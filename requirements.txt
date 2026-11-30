@@ -1,0 +1,10 @@
+torch>=2.1
+torchvision>=0.16
+numpy
+scipy            # linear_sum_assignment for minibatch OT coupling
+datasets>=2.18   # Hugging Face dataset download
+pillow
+matplotlib
+torchmetrics>=1.3
+torch-fidelity   # backend torchmetrics uses for FID/KID Inception features
+tqdm

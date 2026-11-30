@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---- flow matching project ----
+data/processed/
+data/hf_cache/
+runs/
+outputs
+outputs/
+logs/*
+!logs/.gitkeep
+jobs/cluster.env
