@@ -1,16 +1,16 @@
-"""Make the comparison figures for one experiment (all runs under outputs/<experiment>/).
+"""Make the comparison figures for one smoke/sweep job (every model folder inside it).
 
 Usage:
-    python -m src.plot --experiment arch                 # every run in outputs/arch/
-    python -m src.plot --experiment arch --runs small med large   # pick + order runs
+    python -m src.plot --job_id 1234                                   # finds output/*/*_1234/
+    python -m src.plot --group_dir output/sweep/sweep_arch_1234 --runs small med large   # pick + order
 
-Writes to outputs/<experiment>/plots/:
+Writes to <job folder>/plots/:
     metrics_bars.png    one panel per metric; for every model a TRAIN bar and a TEST bar
     samples_grid.png    one row per model, 5 generated images each (same noise seeds)
     loss_curves.png     training loss and held-out (test) loss vs. step
     metrics_table.csv / metrics_table.md   the numbers behind the bar chart
 
-A run is included only if training finished and wrote metrics.json.
+A model is included only if training finished and wrote metrics.json.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import os
 from pathlib import Path
 
 import matplotlib
@@ -38,11 +37,12 @@ ORDER = ["linear", "cosine", "vp", "independent", "uniform", "ot"]
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--experiment", required=True)
-    p.add_argument("--runs_dir", default=os.environ.get("CFM_OUTPUT_DIR", "outputs"),
-                   help="Root output folder (default: $CFM_OUTPUT_DIR, set by jobs/env.sh to your scratch space)")
-    p.add_argument("--runs", nargs="*", default=None, help="Run names to include, in this order")
-    p.add_argument("--plots_name", default="plots", help="Sub-folder of the experiment to write figures to")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--group_dir", help="The job folder, e.g. output/sweep/sweep_arch_1234")
+    g.add_argument("--job_id", help="Find the job folder from its SLURM job id")
+    p.add_argument("--output_root", default=None, help="Parent of output/ (only used with --job_id)")
+    p.add_argument("--runs", nargs="*", default=None, help="Model folders to include, in this order")
+    p.add_argument("--plots_name", default="plots", help="Sub-folder of the job folder to write figures to")
     p.add_argument("--axis", choices=list(AXES), default=None,
                    help="Axis being compared (default: guessed from the experiment name or from the runs)")
     p.add_argument("--arch_config", default=None,
@@ -102,9 +102,9 @@ def pick_axis(runs, experiment: str, axis: str | None):
     else the one setting that differs between runs. None if it can't tell."""
     if axis:
         return axis
-    base = experiment.removeprefix("smoke_")
-    if base in AXES:
-        return base
+    from .outdirs import axis_from_group
+    if axis_from_group(experiment):
+        return axis_from_group(experiment)
     differing = [a for a, (f, _) in AXES.items() if len({str(r[1].get(f)) for r in runs}) > 1]
     return differing[0] if len(differing) == 1 else None
 
@@ -126,6 +126,8 @@ def describe(runs, experiment: str, axis: str | None):
             continue
         vals = {fmt_value(f, m) for _, m, _ in runs}
         parts.append(f"{t}: {vals.pop() if len(vals) == 1 else 'varies'}")
+    data = {f"{m.get('image_size')}px {m.get('resize_filter') or ''}".strip() for _, m, _ in runs}
+    parts.append(f"data: {data.pop() if len(data) == 1 else 'varies'}")
     steps = {m.get("steps") for _, m, _ in runs}
     parts.append(f"steps: {steps.pop() if len(steps) == 1 else 'varies'}")
     n_gen = {m.get("n_gen") for _, m, _ in runs}
@@ -234,13 +236,14 @@ def main():
         ORDER[:0] = [n for n in load_arch_sizes(a.arch_config) if n not in ORDER]
     except Exception as e:  # ordering is cosmetic; never fail plotting over it
         print(f"[plot] could not read arch sizes for ordering ({e}); using name order")
-    exp_dir = Path(a.runs_dir) / a.experiment
+    from .outdirs import find_group
+    exp_dir = Path(a.group_dir) if a.group_dir else find_group(a.job_id, a.output_root)
     runs = load_runs(exp_dir, a.runs)
     if not runs:
         raise SystemExit(f"No finished runs (with metrics.json) in {exp_dir}")
     out = exp_dir / a.plots_name
     out.mkdir(exist_ok=True)
-    labels, title, settings = describe(runs, a.experiment, pick_axis(runs, a.experiment, a.axis))
+    labels, title, settings = describe(runs, exp_dir.name, pick_axis(runs, exp_dir.name, a.axis))
     print(f"[plot] {title}\n[plot] {settings}")
     bar_chart(runs, labels, title, settings, out / "metrics_bars.png")
     samples_grid(runs, labels, title, settings, out / "samples_grid.png")

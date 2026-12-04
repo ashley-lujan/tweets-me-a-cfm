@@ -2,7 +2,10 @@
 # Use another file with:  --arch_config configs/<file>.yaml
 # Any field a size leaves out is taken from `defaults`.
 # See configs/README.md for what each field does and how to make a model wider or deeper.
-# Check parameter counts without training:  python -m src.unet --list
+# Check parameter counts without training:  python -m src.unet --list [--image_size 128]
+# The model is built for the image size of the data you train on (--data_dir). Each ch_mult
+# entry halves the image once, so the same size name gives a deeper "view" at 64px than at 128px;
+# the *_128 sizes add one level so on 128x128 data they have the same shape as the 64px sizes.
 
 defaults:
   base_ch: 64             # WIDTH: channels at full resolution
@@ -33,17 +36,25 @@ sizes:
     num_res_blocks: 2
     attn_res: [16, 8]
     dropout: 0.1
-  
-  test_ashley:
-    base_ch: 128
-    ch_mult: [1, 2, 2, 2]
-    num_res_blocks: 3
-    attn_res: [16, 16, 8]
-    dropout: 0.1
-  
-  test:                  # ~37M parameters
-    base_ch: 256
-    ch_mult: [1, 2, 2, 2, 2, 2]
+
+  # ---- for 128x128 data: one extra level, so each has the same shape as its 64px version ----
+  small_128:              # ~1.2M parameters: levels 128 -> 64 -> 32 -> 16
+    base_ch: 32
+    ch_mult: [1, 1, 2, 2]
+    num_res_blocks: 1
+    attn_res: [16]
+    dropout: 0.0
+
+  med_128:                # ~9.6M: levels 128 -> 64 -> 32 -> 16 -> 8
+    base_ch: 64
+    ch_mult: [1, 1, 2, 2, 2]
     num_res_blocks: 2
-    attn_res: [64, 16]
+    attn_res: [16]
+    dropout: 0.1
+
+  large_128:              # ~40M: levels 128 -> 64 -> 32 -> 16 -> 8
+    base_ch: 128
+    ch_mult: [1, 1, 2, 2, 2]
+    num_res_blocks: 2
+    attn_res: [16, 8]
     dropout: 0.1

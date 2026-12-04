@@ -113,9 +113,22 @@ Run `python -m src.unet --list` to check the parameter counts before spending GP
 width-vs-depth comparison you could also pick a wide model and a deep model with *similar* parameter
 counts.
 
-Limits: with 64x64 images, `ch_mult` can have at most 7 entries (64 → 1 pixel). In practice use
-3 or 4. Every value in `attn_res` should be a resolution the network actually reaches
-(64, 32, 16, 8, ...). Otherwise it is silently unused.
+Limits: the image size must be divisible by 2 once per extra `ch_mult` entry (64 or 128 with up to
+5 entries is fine); otherwise the model stops with a clear message. In practice use 3–5 entries.
+Every value in `attn_res` should be a resolution the network actually reaches (64, 32, 16, 8, ...
+on 64px data); otherwise it is skipped with a warning.
+
+## Image size
+
+The model is built for the image size of the data you train on (`--data_dir`), so the same size name
+has a different shape on 64px and 128px data: each `ch_mult` entry halves the image, and `attn_res` is
+in pixels. The YAML includes `small_128`, `med_128`, `large_128`: one extra level so that on 128x128
+data they have the same shape (same deepest resolution) as `small`, `med`, `large` on 64x64.
+
+```bash
+python -m src.unet --list --image_size 128      # parameter counts and levels at 128px
+bash jobs/sweep.sh arch small_128 med_128 large_128 -- --data_dir data/processed_128_box --batch_size 64
+```
 
 ## Using sizes in every experiment
 
@@ -130,7 +143,7 @@ Limits: with 64x64 images, `ch_mult` can have at most 7 entries (64 → 1 pixel)
 
 ```bash
 # one model with every axis set
-sbatch jobs/train_single.sh --experiment mytest --run_name try1 \
+sbatch jobs/train_single.sh --run_name try1 \
     --arch xl --path cosine --coupling ot --ema_decay 0.9999
 
 # compare sizes, with the other axes fixed
@@ -145,9 +158,9 @@ bash jobs/sweep.sh coupling independent ot -- --arch xl --path cosine
 # compare EMA rates on tiny, from your teammate's size file
 bash jobs/sweep.sh ema 0 0.99 0.999 0.9999 -- --arch tiny --arch_config configs/ali_sizes.yaml
 
-# same sweep on two sizes, kept in separate result folders
-EXP_NAME=path_tiny bash jobs/sweep.sh path linear cosine vp -- --arch tiny
-EXP_NAME=path_xl   bash jobs/sweep.sh path linear cosine vp -- --arch xl
+# same sweep on two sizes: each sweep gets its own output/sweep/sweep_path_<job id>/ folder
+bash jobs/sweep.sh path linear cosine vp -- --arch tiny
+bash jobs/sweep.sh path linear cosine vp -- --arch xl --output_root /scratch/general/vast/$USER/cfm
 ```
 
 Each run's `config.json` and `model_final.pt` store the size name **and** the full settings it used

@@ -16,21 +16,17 @@
 # them on the command line: sbatch --account=X --partition=Y --qos=Z jobs/<job>.sh
 
 # SMOKE TEST for the "path" experiment: probability path (linear | cosine | vp)
-# Trains one quick, okay-ish model (5k steps) and makes the same plots a full sweep
-# would, but for this single model, so you can see what the analysis looks like.
-#   sbatch jobs/smoke_path.sh                  (extra args go to src/train.py)
-#   sbatch jobs/smoke_path.sh --path <value>    (try another value; its run folder and plots_<value>/ are named after it)
-source jobs/env.sh
-# Work out which run this job trains (the last --path / --run_name you passed wins), so the
-# plots show only that one model.
-RUN=cosine; prev=""
-for x in "$@"; do
-    case "$prev" in --path) RUN=$x ;; --run_name) RUN_NAME=$x ;; esac
-    prev=$x
-done
-RUN=${RUN_NAME:-$RUN}
-EXP=smoke_path
-python -m src.train --experiment "$EXP" --run_name "$RUN" --path cosine \
+# Trains one quick, okay-ish model (5k steps) in a NEW folder and plots just that model:
+#   <output root>/output/smoke/smoke_path_<job id>/<value>/      plots in .../smoke_path_<job id>/plots/
+#   sbatch jobs/smoke_path.sh                          (extra args go to src/train.py)
+#   sbatch jobs/smoke_path.sh --path <value>              (try another value)
+#   sbatch jobs/smoke_path.sh --output_root /scratch/general/vast/$USER/cfm
+# Continue it later with:  bash jobs/resume.sh <job id> -- --steps 10000
+source jobs/env.sh "$@"
+RUN=$(arg_value --path cosine "$@")
+RUN=$(arg_value --run_name "$RUN" "$@")
+GROUP="$CFM_OUTPUT_ROOT/output/smoke/smoke_path_${SLURM_JOB_ID:-local$(date +%Y%m%d-%H%M%S)}"
+python -m src.train --run_dir "$GROUP/$RUN" --run_name "$RUN" --path cosine \
     --steps 5000 --sample_every 1000 --ckpt_every 1000 --n_gen 1000 "$@" || exit 1
-python -m src.plot --experiment "$EXP" --axis path --runs "$RUN" --plots_name "plots_$RUN"
-echo "Look at outputs/$EXP/plots_$RUN/ (metrics_bars.png, samples_grid.png, loss_curves.png)"
+python -m src.plot --group_dir "$GROUP" --axis path
+echo "Look at $GROUP/plots/ (metrics_bars.png, samples_grid.png, loss_curves.png)"

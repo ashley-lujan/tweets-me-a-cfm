@@ -132,6 +132,12 @@ class UNet(nn.Module):
     def __init__(self, image_size=64, in_ch=3, base_ch=64, ch_mult=(1, 2, 2, 2), num_res_blocks=2,
                  attn_res=(16,), num_heads=4, dropout=0.1):
         super().__init__()
+        n_down = len(ch_mult) - 1
+        if image_size % (2 ** n_down):
+            ok = [2 ** n_down * k for k in range(1, 9)]
+            raise ValueError(
+                f"image_size {image_size} can't be halved {n_down} times cleanly (ch_mult has {len(ch_mult)} "
+                f"levels). Use an image size divisible by {2 ** n_down} (e.g. {ok[:6]}) or fewer ch_mult levels.")
         emb_dim = base_ch * 4
         self.base_ch = base_ch
         self.time_mlp = nn.Sequential(nn.Linear(base_ch, emb_dim), nn.SiLU(), nn.Linear(emb_dim, emb_dim))
@@ -224,11 +230,15 @@ def main():
     ap.add_argument("--list", action="store_true", help="(default action) print every size")
     a = ap.parse_args()
     print(f"{a.arch_config}  (image_size={a.image_size})")
-    print(f"{'name':<14}{'params':>10}  base_ch  ch_mult        res_blocks  attn_res  heads  dropout")
+    print(f"{'name':<14}{'params':>10}  base_ch  ch_mult        res_blocks  attn_res  heads  dropout  levels (px)")
     for name, c in load_arch_sizes(a.arch_config).items():
-        n = count_params(build_unet(c, a.image_size))
-        print(f"{name:<14}{n / 1e6:>9.2f}M  {c['base_ch']:<7}  {str(c['ch_mult']):<13}  "
-              f"{c['num_res_blocks']:<10}  {str(c['attn_res']):<8}  {c['num_heads']:<5}  {c['dropout']}")
+        try:
+            n = f"{count_params(build_unet(c, a.image_size)) / 1e6:>9.2f}M"
+        except ValueError:
+            n = f"{'n/a':>10}"  # this size can't be built at this image size
+        levels = " -> ".join(str(a.image_size // 2 ** i) for i in range(len(c["ch_mult"])))
+        print(f"{name:<14}{n}  {c['base_ch']:<7}  {str(c['ch_mult']):<13}  "
+              f"{c['num_res_blocks']:<10}  {str(c['attn_res']):<8}  {c['num_heads']:<5}  {c['dropout']:<7}  {levels}")
 
 
 if __name__ == "__main__":

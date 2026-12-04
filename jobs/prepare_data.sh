@@ -15,7 +15,11 @@
 # 'source jobs/cluster.env' before sbatch (env vars override #SBATCH lines), or pass
 # them on the command line: sbatch --account=X --partition=Y --qos=Z jobs/<job>.sh
 
-# Download FeiyanZhou/mario_data, keep every 10th frame, resize to 64x64, block train/test split.
-# Extra args go to src/prepare_data.py, e.g.  sbatch jobs/prepare_data.sh --every 5 --image_size 32
+# Download FeiyanZhou/mario_data (first time only; cached in data/raw/), keep every 10th frame,
+# resize, block train/test split -> data/processed_<size>_<filter>/
+# Extra args go to src/prepare_data.py, e.g.
+#   sbatch jobs/prepare_data.sh                                  # 64px, box filter
+#   sbatch jobs/prepare_data.sh --image_size 128                 # 128px, reuses the cached download
+#   sbatch jobs/prepare_data.sh --image_size 128 --resize_filter nearest
 source jobs/env.sh
-python -m src.prepare_data 
+python -m src.prepare_data --data_dir --image_size 128 /scratch/general/vast/u0973502/tweets-me-a-cfm/data_dir

@@ -224,8 +224,11 @@ __marimo__/
 
 # ---- flow matching project ----
 data/processed/
+data/processed*/
+data/raw/
 data/hf_cache/
 runs/
+output/
 outputs
 outputs/
 logs/*

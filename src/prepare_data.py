@@ -1,10 +1,18 @@
 """Download the Mario gameplay frames, subsample every Nth frame, resize, and split.
 
 Usage (from the repo root):
-    python -m src.prepare_data                       # real data from Hugging Face
-    python -m src.prepare_data --source fake --n_fake 2000   # offline synthetic data for testing
+    python -m src.prepare_data                                   # 64x64, box filter -> data/processed_64_box/
+    python -m src.prepare_data --image_size 128                  # -> data/processed_128_box/
+    python -m src.prepare_data --image_size 128 --resize_filter nearest   # -> data/processed_128_nearest/
+    python -m src.prepare_data --source fake --n_fake 2000       # offline synthetic data for testing
 
-Outputs (all under --out_dir, default data/processed/):
+Train on a folder with:  python -m src.train --data_dir data/processed_128_box ...
+
+Only the FIRST run downloads from Hugging Face: the kept frames (every Nth, at their original
+resolution) are cached in data/raw/, and later runs with other sizes / filters / splits reuse
+that cache. --refresh_raw forces a fresh download.
+
+Outputs (all under --out_dir, default data/processed_<size>_<filter>/):
     train.npy / test.npy    uint8 arrays, shape (N, H, W, 3)
     splits.csv              one row per kept frame: original index, block id, split
     summary.json            counts, settings, and the detected dataset schema
@@ -31,6 +39,8 @@ import numpy as np
 from PIL import Image
 
 HF_DATASET = "FeiyanZhou/mario_data"
+FILTERS = {"box": Image.BOX, "nearest": Image.NEAREST, "bilinear": Image.BILINEAR,
+           "bicubic": Image.BICUBIC, "lanczos": Image.LANCZOS}
 
 
 def parse_args():
@@ -45,6 +55,9 @@ def parse_args():
                         "Default keeps the dataset's own row order.")
     p.add_argument("--every", type=int, default=10, help="Keep every Nth frame")
     p.add_argument("--image_size", type=int, default=64, help="Frames are resized to image_size x image_size")
+    p.add_argument("--resize_filter", choices=list(FILTERS), default="box",
+                   help="Resampling filter. box (area average) and nearest keep pixel art crisp; "
+                        "bicubic / lanczos / bilinear smooth it (bicubic was the old default)")
     p.add_argument("--test_frac", type=float, default=0.1)
     p.add_argument("--split_mode", choices=["block", "random"], default="block")
     p.add_argument("--block_size", type=int, default=50, help="Kept frames per block (block split only)")
@@ -53,8 +66,13 @@ def parse_args():
     p.add_argument("--no_streaming", action="store_true",
                    help="Download the full dataset instead of streaming it (needed if you pass --order_column)")
     p.add_argument("--n_fake", type=int, default=2000, help="Number of synthetic frames for --source fake")
-    p.add_argument("--out_dir", default="data/processed")
-    return p.parse_args()
+    p.add_argument("--out_dir", default=None, help="Default: data/processed_<image_size>_<resize_filter>")
+    p.add_argument("--raw_dir", default="data/raw", help="Where the full-resolution kept frames are cached")
+    p.add_argument("--refresh_raw", action="store_true", help="Ignore the cache and download again")
+    a = p.parse_args()
+    if a.out_dir is None:
+        a.out_dir = f"data/processed_{a.image_size}_{a.resize_filter}" + ("_fake" if a.source == "fake" else "")
+    return a
 
 
 # --------------------------------------------------------------------------------------
@@ -87,8 +105,8 @@ def _to_pil(x) -> Image.Image:
     return Image.fromarray(arr.squeeze())
 
 
-def _resize(img: Image.Image, size: int) -> np.ndarray:
-    img = img.convert("RGB").resize((size, size), Image.BICUBIC)
+def _resize(frame: np.ndarray, size: int, filt: str) -> np.ndarray:
+    img = Image.fromarray(frame).resize((size, size), FILTERS[filt])
     return np.asarray(img, dtype=np.uint8)
 
 
@@ -157,33 +175,57 @@ def assign_splits(n: int, args) -> tuple[np.ndarray, np.ndarray]:
     return block, is_test
 
 
+def raw_cache_path(args) -> Path:
+    """One cache file per (source, dataset, split, ordering, every, max_frames) combination."""
+    key = [args.source, args.dataset.replace("/", "__") if args.source == "hf" else f"n{args.n_fake}",
+           args.hf_split or "all", args.order_column or "roworder", args.image_column or "auto",
+           f"every{args.every}", f"max{args.max_frames}" if args.max_frames else "full"]
+    return Path(args.raw_dir) / ("frames_" + "_".join(key) + ".npz")
+
+
+def load_kept_frames(args, schema: dict):
+    """Every Nth frame at ORIGINAL resolution (RGB uint8), from the cache or from the source."""
+    cache = raw_cache_path(args)
+    if cache.exists() and not args.refresh_raw:
+        z = np.load(cache, allow_pickle=True)
+        frames = list(z["frames"]) if z["frames"].dtype == object else z["frames"]
+        schema.update(json.loads(str(z["schema"])))
+        print(f"[prepare_data] using cached frames {cache} ({len(frames)} frames, no download)", flush=True)
+        return frames, z["kept_idx"]
+
+    frames_iter = iter_hf_frames(args, schema) if args.source == "hf" else iter_fake_frames(args, schema)
+    frames, kept_idx = [], []
+    for orig_idx, raw in frames_iter:
+        if orig_idx % args.every != 0:
+            continue
+        frames.append(np.asarray(_to_pil(raw).convert("RGB"), dtype=np.uint8))
+        kept_idx.append(orig_idx)
+        if len(kept_idx) % 1000 == 0:
+            print(f"[prepare_data] kept {len(kept_idx)} frames (raw index {orig_idx})", flush=True)
+        if args.max_frames and len(kept_idx) >= args.max_frames:
+            break
+    if not frames:
+        raise RuntimeError("No frames were loaded")
+    shapes = {f.shape for f in frames}
+    stored = np.stack(frames) if len(shapes) == 1 else np.array(frames + [None], dtype=object)[:-1]
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(cache, frames=stored, kept_idx=np.array(kept_idx), schema=json.dumps(schema))
+    print(f"[prepare_data] cached {len(frames)} full-resolution frames in {cache} "
+          f"({sum(f.nbytes for f in frames) / 1e9:.2f} GB); later sizes/filters reuse it", flush=True)
+    return frames, np.array(kept_idx)
+
+
 def main():
     args = parse_args()
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     schema: dict = {}
-    frames_iter = iter_hf_frames(args, schema) if args.source == "hf" else iter_fake_frames(args, schema)
-
-    kept_imgs, kept_idx = [], []
-    first_size = None
-    for orig_idx, raw in frames_iter:
-        if orig_idx % args.every != 0:
-            continue
-        img = _to_pil(raw)
-        first_size = first_size or img.size
-        kept_imgs.append(_resize(img, args.image_size))
-        kept_idx.append(orig_idx)
-        if len(kept_idx) % 1000 == 0:
-            print(f"[prepare_data] kept {len(kept_idx)} frames (raw index {orig_idx})", flush=True)
-        if args.max_frames and len(kept_idx) >= args.max_frames:
-            break
-
-    if not kept_imgs:
-        raise RuntimeError("No frames were loaded")
+    frames, kept_idx = load_kept_frames(args, schema)
+    first_size = (frames[0].shape[1], frames[0].shape[0])  # (W, H)
+    kept_imgs = [_resize(f, args.image_size, args.resize_filter) for f in frames]
 
     imgs = np.stack(kept_imgs)
-    kept_idx = np.array(kept_idx)
     block, is_test = assign_splits(len(imgs), args)
 
     np.save(out / "train.npy", imgs[~is_test])
@@ -200,6 +242,7 @@ def main():
         "dataset": args.dataset if args.source == "hf" else "synthetic",
         "every": args.every,
         "image_size": args.image_size,
+        "resize_filter": args.resize_filter,
         "original_frame_size_wh": list(first_size) if first_size else None,
         "split_mode": args.split_mode,
         "block_size": args.block_size if args.split_mode == "block" else 1,

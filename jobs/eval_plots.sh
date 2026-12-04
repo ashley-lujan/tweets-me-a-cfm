@@ -15,9 +15,10 @@
 # 'source jobs/cluster.env' before sbatch (env vars override #SBATCH lines), or pass
 # them on the command line: sbatch --account=X --partition=Y --qos=Z jobs/<job>.sh
 
-# Bar charts (train vs test metrics), 5-image grid per model, loss curves, metric table.
-#   sbatch jobs/eval_plots.sh --experiment arch
-#   sbatch jobs/eval_plots.sh --experiment arch --runs small med large
-# Figures land in outputs/<experiment>/plots/.
-source jobs/env.sh
+# Bar charts (train vs test metrics), 5-image grid per model, loss curves, metric table
+# for every model in one smoke/sweep job. Figures land in <job folder>/plots/.
+#   sbatch jobs/eval_plots.sh --job_id 1234
+#   sbatch jobs/eval_plots.sh --group_dir output/sweep/sweep_arch_1234 --runs small med large
+#   sbatch jobs/eval_plots.sh --job_id 1234 --output_root /scratch/general/vast/$USER/cfm
+source jobs/env.sh "$@"
 python -m src.plot "$@"

@@ -6,17 +6,19 @@ All four experiment axes are command-line flags:
     --coupling   independent | ot                (noise/data pairing, see src/flow.py)
     --ema_decay  float, 0 = off (e.g. 0, 0.999, 0.9999)
 
-Example:
-    python -m src.train --experiment arch --run_name small --arch small --steps 20000
+Every training run gets a NEW folder (see src/outdirs.py):
+    <output_root>/output/single/single_<job id>/<run_name>/      by default
+    --run_dir DIR                                                 exact folder (the smoke/sweep jobs set this)
+It refuses to start in a folder that already holds a trained model.
 
-Outputs go to $CFM_OUTPUT_DIR/<experiment>/<run_name>/ (jobs/env.sh points this at your
-CHPC scratch space and links it as ./outputs):
-    config.json, ckpt.pt (full resumable checkpoint: weights, EMA, optimiser),
-    model_final.pt (just the final sampling weights + config), log.csv (loss curve), progress/step_XXXXXX.png,
-    and at the end metrics.json + samples_5.png via src/evaluate.py.
+Resuming is explicit:
+    python -m src.train --resume_dir output/sweep/sweep_arch_1234/large [--steps 40000]
+reloads that model's saved settings and checkpoint and keeps training in the same folder, up to
+--steps (default: the steps it was started with). jobs/resume.sh does this from a job id.
 
-If ckpt.pt already exists in the run directory, training resumes from it. This makes it
-safe to resubmit a job that hit the SLURM time limit.
+Each run folder holds: config.json, ckpt.pt (full checkpoint: weights, EMA, optimiser),
+model_final.pt (final sampling weights + config), log.csv (loss curve), progress/step_XXXXXX.png,
+and at the end metrics.json + samples_5.png via src/evaluate.py.
 """
 
 from __future__ import annotations
@@ -24,7 +26,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import os
 import math
 import time
 from pathlib import Path
@@ -34,19 +35,23 @@ import torch
 from .data import InfiniteLoader, load_split, to_tensor
 from .grid import save_image_grid
 from .flow import EMA, build_path, cfm_loss, sample, to_uint8
+from .outdirs import group_dir, job_id
 from .unet import DEFAULT_ARCH_CONFIG, build_unet, count_params, resolve_arch
 
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     # bookkeeping
-    p.add_argument("--experiment", default="default", help="Groups runs: outputs/<experiment>/<run_name>")
-    p.add_argument("--run_name", default=None, help="Defaults to a name built from the settings")
-    p.add_argument("--name_by", choices=["arch", "path", "coupling", "ema"], default=None,
-                   help="If --run_name is not given, name the run after this axis's value (used by the smoke jobs)")
-    p.add_argument("--runs_dir", default=os.environ.get("CFM_OUTPUT_DIR", "outputs"),
-                   help="Root output folder (default: $CFM_OUTPUT_DIR, set by jobs/env.sh to your scratch space)")
-    p.add_argument("--data_dir", default="data/processed")
+    p.add_argument("--output_root", default=None,
+                   help="Parent folder of output/ (default: $CFM_OUTPUT_ROOT, else the repo folder)")
+    p.add_argument("--run_name", default=None, help="Model folder name (default: built from the settings)")
+    p.add_argument("--run_dir", default=None,
+                   help="Exact folder for this NEW run (default: <output_root>/output/single/single_<job id>/<run_name>)")
+    p.add_argument("--resume_dir", default=None,
+                   help="Continue the model in this folder with its saved settings (only --steps and the "
+                        "logging/eval flags may change)")
+    p.add_argument("--data_dir", default="data/processed_64_box",
+                   help="A folder made by src.prepare_data, e.g. data/processed_128_box (its image size sets the model's)")
     p.add_argument("--seed", type=int, default=0)
     # ---- the four experiment axes ----
     p.add_argument("--arch", default="small", help="A size NAME from --arch_config (see configs/README.md)")
@@ -58,7 +63,8 @@ def parse_args(argv=None):
     # path option
     p.add_argument("--sigma_min", type=float, default=0.0, help="Linear path only: noise left at t=1")
     # optimisation
-    p.add_argument("--steps", type=int, default=20000)
+    p.add_argument("--steps", type=int, default=None, help="Total training steps (default 20000; "
+                   "with --resume_dir: the run's original target)")
     p.add_argument("--batch_size", type=int, default=128)
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--warmup_steps", type=int, default=500)
@@ -76,13 +82,48 @@ def parse_args(argv=None):
     p.add_argument("--no_fid", action="store_true")
     p.add_argument("--skip_eval", action="store_true")
     a = p.parse_args(argv)
+    if a.resume_dir:
+        # Which flags were typed explicitly? (re-parse with every default suppressed)
+        for act in p._actions:
+            act.default = argparse.SUPPRESS
+        given = set(vars(p.parse_args(argv)))
+        return resume_args(a, given)
+    if a.steps is None:
+        a.steps = 20000
     if a.coupling == "uniform":
         a.coupling = "independent"
     resolve_arch(a.arch, a.arch_config)  # fail fast on an unknown size name, before loading data
-    if a.run_name is None and a.name_by:
-        a.run_name = {"arch": a.arch, "path": a.path, "coupling": a.coupling, "ema": f"{a.ema_decay:g}"}[a.name_by]
     if a.run_name is None:
         a.run_name = f"{a.arch}_{a.path}_{a.coupling}_ema{a.ema_decay:g}"
+    if a.run_dir is None:
+        a.run_dir = str(group_dir("single", None, job_id(), a.output_root) / a.run_name)
+    if (Path(a.run_dir) / "ckpt.pt").exists():
+        raise SystemExit(f"{a.run_dir} already holds a trained model. New runs never reuse a folder: pick "
+                         f"another --run_dir / --run_name, or continue that model with --resume_dir {a.run_dir}")
+    return a
+
+
+# Settings a resumed run ALWAYS takes from its saved config.json (changing them mid-run would
+# silently mix two different models). Everything else (steps, logging, eval flags) also comes
+# from the saved config unless you pass it again explicitly.
+FROZEN = ["arch", "arch_config", "arch_params", "path", "coupling", "ema_decay", "no_ema_warmup", "sigma_min",
+          "batch_size", "lr", "warmup_steps", "grad_clip", "hflip", "no_amp", "seed", "data_dir", "run_name"]
+
+
+def resume_args(a, given: set):
+    run_dir = Path(a.resume_dir)
+    cfg_path = run_dir / "config.json"
+    if not (run_dir / "ckpt.pt").exists() or not cfg_path.exists():
+        raise SystemExit(f"--resume_dir {run_dir}: no ckpt.pt / config.json there, nothing to resume")
+    saved = json.loads(cfg_path.read_text())
+    ignored = sorted(k for k in given if k in FROZEN)
+    if ignored:
+        print(f"[train] --resume_dir: ignoring {ignored}; a resumed model keeps its saved settings", flush=True)
+    for k, v in vars(a).items():
+        if k in saved and (k in FROZEN or k not in given) and k not in ("resume_dir", "run_dir", "output_root"):
+            setattr(a, k, saved[k])
+    a.run_dir = str(run_dir)
+    a.saved_arch_params = saved.get("arch_params")
     return a
 
 
@@ -101,8 +142,9 @@ def main(argv=None):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    run_dir = Path(args.runs_dir) / args.experiment / args.run_name
+    run_dir = Path(args.run_dir)
     (run_dir / "progress").mkdir(parents=True, exist_ok=True)
+    print(f"[train] run folder: {run_dir}", flush=True)
 
     # ---- data ----
     train = to_tensor(load_split(args.data_dir, "train")).to(device)
@@ -112,37 +154,38 @@ def main(argv=None):
     print(f"[train] device={device} train={tuple(train.shape)} test={tuple(test.shape)}", flush=True)
 
     # ---- model ----
-    cfg = vars(args) | {"image_size": image_size, "arch_params": resolve_arch(args.arch, args.arch_config)}
+    arch_params = getattr(args, "saved_arch_params", None) or resolve_arch(args.arch, args.arch_config)
+    cfg = {k: v for k, v in vars(args).items() if k != "saved_arch_params"}
+    cfg |= {"image_size": image_size, "arch_params": arch_params, "group": run_dir.parent.name}
     model = build_model_from_cfg(cfg).to(device)
     cfg["params"] = count_params(model)
     print(f"[train] arch={args.arch} params={cfg['params'] / 1e6:.2f}M path={args.path} "
           f"coupling={args.coupling} ema_decay={args.ema_decay}", flush=True)
-    (run_dir / "config.json").write_text(json.dumps(cfg, indent=2))
 
     path = build_path(args.path, args.sigma_min)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / max(1, args.warmup_steps)))
     ema = EMA(model, args.ema_decay, warmup=not args.no_ema_warmup) if args.ema_decay > 0 else None
 
-    # ---- resume ----
+    # ---- resume (only with --resume_dir) ----
     step = 0
     ckpt_path = run_dir / "ckpt.pt"
-    if ckpt_path.exists():
+    if args.resume_dir:
         ck = torch.load(ckpt_path, map_location=device)
-        old = ck.get("cfg", {})
-        changed = [k for k in ("arch_params", "path", "coupling", "ema_decay", "image_size")
-                   if k in old and old[k] != cfg[k]]
-        if changed:
-            raise SystemExit(
-                f"{run_dir} already holds a run with different settings ({', '.join(changed)}), so it can't "
-                f"be resumed with these. Use another --run_name / --experiment, or delete that folder.")
+        if ck["step"] > args.steps:
+            raise SystemExit(f"{run_dir} is already at step {ck['step']}, past --steps {args.steps}; "
+                             f"pass a larger --steps to train it further.")
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
         sched.load_state_dict(ck["sched"])
         if ema is not None and ck.get("ema") is not None:
             ema.load_state_dict(ck["ema"])
         step = ck["step"]
-        print(f"[train] resumed from step {step}", flush=True)
+        if step == args.steps:
+            print(f"[train] already at step {step}: nothing to train, re-evaluating", flush=True)
+        else:
+            print(f"[train] resumed from step {step}, training to {args.steps}", flush=True)
+    (run_dir / "config.json").write_text(json.dumps(cfg, indent=2))
 
     def save_ckpt():
         torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),

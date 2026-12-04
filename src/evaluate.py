@@ -1,7 +1,7 @@
 """Compute final metrics for one trained model and save 5 example images.
 
 Usage:
-    python -m src.evaluate --run_dir outputs/arch/small [--n_gen 2000] [--no_fid]
+    python -m src.evaluate --run_dir output/sweep/sweep_arch_1234/small [--n_gen 2000] [--no_fid]
 
 Writes into the run directory:
     metrics.json    {"train": {...}, "test": {...}, "params": ..., ...}
@@ -30,7 +30,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .data import load_split, to_tensor
+from .data import data_info, load_split, to_tensor
 from .grid import save_image_grid
 from .flow import build_path, cfm_loss, sample, to_uint8
 
@@ -126,8 +126,10 @@ def evaluate_run(run_dir, model=None, n_gen=None, sample_steps=None, no_fid=Fals
             print(f"[evaluate] {split} fid = {metrics[split]['fid']:.2f}  kid = {metrics[split]['kid']:.4f}", flush=True)
 
     metrics.update({
-        "run_name": cfg["run_name"], "experiment": cfg["experiment"],
+        "run_name": cfg["run_name"], "group": cfg.get("group"),
         "arch": cfg["arch"], "arch_params": cfg.get("arch_params"), "path": cfg["path"], "coupling": cfg["coupling"], "ema_decay": cfg["ema_decay"],
+        "image_size": cfg.get("image_size"), "data_dir": cfg.get("data_dir"),
+        "resize_filter": data_info(cfg["data_dir"]).get("resize_filter"),
         "params": cfg.get("params"), "steps": cfg["steps"], "n_gen": n_gen, "sample_steps": sample_steps,
         "evaluated_weights": "ema" if use_ema and cfg["ema_decay"] > 0 else "raw",
     })

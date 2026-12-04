@@ -15,8 +15,11 @@
 # 'source jobs/cluster.env' before sbatch (env vars override #SBATCH lines), or pass
 # them on the command line: sbatch --account=X --partition=Y --qos=Z jobs/<job>.sh
 
-# Train ONE model. Every argument is passed to src/train.py, e.g.
-#   sbatch jobs/train_single.sh --experiment arch --run_name large --arch large
-# Re-submitting the same command resumes from outputs/<experiment>/<run_name>/ckpt.pt.
-source jobs/env.sh
+# Train ONE model in a new folder: <output root>/output/single/single_<job id>/<run_name>/
+#   sbatch jobs/train_single.sh --arch large --path cosine
+#   sbatch jobs/train_single.sh --arch large --output_root /scratch/general/vast/$USER/cfm
+# Continue an existing model instead (same folder, saved settings):
+#   sbatch jobs/train_single.sh --resume_dir output/sweep/sweep_arch_1234/large --steps 40000
+# (jobs/resume.sh does this for a whole smoke/sweep job from its job id.)
+source jobs/env.sh "$@"
 python -m src.train "$@"

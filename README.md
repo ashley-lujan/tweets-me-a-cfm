@@ -16,32 +16,38 @@ and use them in any experiment. **[configs/README.md](configs/README.md) explain
 make a model wider or deeper, and has examples.**
 
 Defaults when an axis is not being varied: `--arch small --path linear --coupling independent --ema_decay 0.999`,
-20k steps, batch 128, lr 2e-4, 64x64 images.
+20k steps, batch 128, lr 2e-4, data `data/processed_64_box` (64x64). Build other image sizes with
+`--image_size` / `--resize_filter` and train on them with `--data_dir` (see [data/README.md](data/README.md)).
 
 ## Repository layout
 
 ```
 configs/   arch_sizes.yaml: the named U-Net sizes; README.md: how width/depth map to its fields
 data/      README.md explains the every-10th-frame subsampling and the block train/test split
-           processed/ (git-ignored) is where train.npy / test.npy / splits.csv are written
+           processed_<size>_<filter>/ (git-ignored): train.npy / test.npy / splits.csv per data version
+           raw/ (git-ignored): cache of the downloaded frames, so new sizes don't re-download
 src/
-  prepare_data.py   download, keep every 10th frame, resize, split
+  prepare_data.py   download (once), keep every 10th frame, resize (--image_size, --resize_filter), split
   unet.py           U-Net velocity model built from a named size; `python -m src.unet` lists sizes
   flow.py           probability paths, couplings (independent / OT), EMA, CFM loss, ODE sampler
-  train.py          train ONE model (all four axes are CLI flags); resumable
+  train.py          train ONE model in a new folder (all four axes are CLI flags); --resume_dir continues one
+  outdirs.py        where runs live: output/<smoke|sweep|single>/<name>_<job id>/<model>/
   evaluate.py       final metrics (loss, FID, KID on train and test) + 5 sample images
-  plot.py           compare all runs of an experiment: bar charts, image grid, loss curves
+  plot.py           compare all models of one job: bar charts, image grid, loss curves
 jobs/
   setup_env.sh      one-time conda env setup (login node)
   cluster.env.example   your account/partition/qos; copy to jobs/cluster.env
   prepare_data.sh   SLURM: build the dataset
   train_single.sh   SLURM: train one model (args go straight to src/train.py)
   smoke_{arch,path,coupling,ema}.sh   SLURM: one quick model + its plots, per experiment
-  sweep.sh          login node: submit one train job per variant + a plots job after them
-  eval_plots.sh     SLURM: make the plots for an experiment
-outputs/   (git-ignored symlink to your CHPC scratch) outputs/<experiment>/<variant>/ saved models, logs, metrics;
-           plots in outputs/<experiment>/plots/
-logs/      SLURM stdout/stderr, named <job-name>-<jobid>.out
+  sweep.sh          login node: one SLURM array job (a model per variant) + a plots job after it
+  resume.sh         login node: continue the models of an earlier smoke/sweep job, by job id
+  train_array.sh    one task of a sweep/resume array (submitted for you)
+  eval_plots.sh     SLURM: make the plots for one job
+  args.sh, env.sh   helpers sourced by the jobs
+output/    (git-ignored) models, metrics and plots, one folder per job (see "Where runs are saved");
+           lives under --output_root, so it can be here or on scratch
+logs/      SLURM stdout/stderr, named <job-name>-<jobid>.out (arrays: <job-name>-<jobid>_<task>.out)
 ```
 
 ## How flow matching works here (short version)
@@ -69,7 +75,8 @@ git clone https://github.com/ashley-lujan/tweets-me-a-cfm.git && cd tweets-me-a-
 cp jobs/cluster.env.example jobs/cluster.env   # edit account / partition / qos if yours differ
 source jobs/cluster.env
 bash jobs/setup_env.sh                         # creates conda env "cfm" from requirements.txt
-sbatch jobs/prepare_data.sh                    # builds data/processed/  (check logs/download_data-*.out)
+sbatch jobs/prepare_data.sh                    # builds data/processed_64_box/ (check logs/download_data-*.out)
+sbatch jobs/prepare_data.sh --image_size 128   # optional: data/processed_128_box/, reuses the download
 ```
 
 Always submit jobs **from the repo root**; the scripts use paths relative to it.
@@ -107,14 +114,53 @@ nvidia-smi                          # check the GPU is visible
 More: [CHPC Python/conda guide](https://www.chpc.utah.edu/documentation/software/python-anaconda.php),
 [conda: managing environments](https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html).
 
-### Where trained models are saved
+### Where runs are saved
 
-Every run saves its models to **scratch**, not your home directory:
-`/scratch/general/vast/$USER/tweets-me-a-cfm/outputs/<experiment>/<variant>/`.
-The jobs also create a symlink `./outputs` in the repo that points there, so `outputs/arch/small/` works
-from the repo root. To use another location, set `CFM_OUTPUT_DIR` in `jobs/cluster.env`.
+**Every job trains new models in its own folder**, named after its SLURM job id, so a new job never
+reuses or overwrites an older one:
 
-Each run folder contains:
+```
+<output root>/output/
+  smoke/smoke_<axis>_<job id>/<model>/      e.g. smoke/smoke_arch_812345/large/
+  sweep/sweep_<axis>_<job id>/<model>/      e.g. sweep/sweep_arch_812400/{small,large,test}/
+  single/single_<job id>/<run name>/        jobs/train_single.sh (and plain `python -m src.train`)
+  .../plots/                                 the job's figures, next to its models
+```
+
+A sweep is submitted as one SLURM **job array**, so all of its models share one job id
+(`squeue` shows them as `812400_0`, `812400_1`, ...). Runs started without SLURM use `local<date-time>`.
+
+**Choosing the output root.** `<output root>` is the parent folder of `output/`. Every job takes
+`--output_root DIR`. Without it, the root is `$CFM_OUTPUT_ROOT` (set a default in `jobs/cluster.env`),
+and without that it is the repo folder itself.
+
+```bash
+sbatch jobs/smoke_arch.sh --arch large                                              # -> ./output/smoke/...
+sbatch jobs/smoke_arch.sh --arch test --output_root /scratch/general/vast/$USER/cfm  # -> scratch
+bash jobs/sweep.sh arch small large test -- --output_root /scratch/general/vast/$USER/cfm
+```
+
+Big models are better on scratch: CHPC home directories are small, while scratch is large but
+**purged when files go unused for about 60 days**
+([CHPC storage docs](https://www.chpc.utah.edu/resources/storage_services.php)). Copy the
+`model_final.pt` files and `plots/` folders you need for the report somewhere permanent.
+
+**Resuming is explicit**, by job id. It continues training in the *original* folder and re-makes its plots:
+
+```bash
+bash jobs/resume.sh 812400                       # every model of that job
+bash jobs/resume.sh 812400 large                 # only its "large" model
+bash jobs/resume.sh 812400 -- --steps 40000      # train further than originally planned
+bash jobs/resume.sh 812400 -- --output_root /scratch/general/vast/$USER/cfm   # if the job lives there
+```
+
+Each model reloads its saved settings and checkpoint. Only `--steps` and logging/eval flags can change
+(other flags are ignored with a message). A model already at its target steps is just re-evaluated.
+Checkpoints are written every `--ckpt_every` steps (2000 by default, 1000 in smoke tests), so a job that
+times out loses at most that many steps. For one model by hand:
+`sbatch jobs/train_single.sh --resume_dir output/sweep/sweep_arch_812400/large --steps 40000`.
+
+Each model folder contains:
 
 | File | What it is |
 |---|---|
@@ -123,16 +169,12 @@ Each run folder contains:
 | `config.json`, `log.csv` | all settings, and the loss curve |
 | `metrics.json`, `samples_5.png`, `progress/` | final metrics, the 5 images, sample grids during training |
 
-CHPC's scratch is large but **purged when files go unused for about 60 days**
-([CHPC storage docs](https://www.chpc.utah.edu/resources/storage_services.php)). Copy the
-`model_final.pt` files and `plots/` folders you need for the report to your home or group space.
-
 To load a saved model yourself:
 
 ```python
 import torch
 from src.train import build_model_from_cfg
-ck = torch.load("outputs/arch/small/model_final.pt", map_location="cpu")
+ck = torch.load("output/sweep/sweep_arch_812400/small/model_final.pt", map_location="cpu")
 model = build_model_from_cfg(ck["cfg"]); model.load_state_dict(ck["state_dict"])
 ```
 
@@ -143,7 +185,7 @@ model = build_model_from_cfg(ck["cfg"]); model.load_state_dict(ck["state_dict"])
 directly: `sbatch --account=X --partition=Y --qos=Z jobs/train_single.sh ...`. Run `myallocation` on
 CHPC to see which accounts and partitions you have.
 
-After `prepare_data` finishes, open `data/processed/preview.png` and `summary.json` to check the frames
+After `prepare_data` finishes, open `data/processed_64_box/preview.png` and `summary.json` to check the frames
 look right and the train/test counts make sense. If it fails to find the image column, rerun with
 `--image_column <name>` (the log prints the dataset's columns).
 
@@ -152,13 +194,14 @@ look right and the train/test counts make sense. If it fails to find the image c
 Every experiment follows the same three steps:
 
 1. **Smoke test** (one quick model, ~5k steps) to check the pipeline and see what the analysis looks like.
-   Pass a different value to try it (e.g. `sbatch jobs/smoke_path.sh --path vp`); each value gets its
-   own run folder and `plots_<value>/`, and only that one model is plotted.
-2. **Sweep**: train one full model per variant.
+   Pass a different value to try it (e.g. `sbatch jobs/smoke_path.sh --path vp`). Every smoke job gets
+   its own folder `output/smoke/smoke_<axis>_<job id>/` with that one model and its plots.
+2. **Sweep**: train one full model per variant, all in `output/sweep/sweep_<axis>_<job id>/`.
 3. **Plots**: bar charts of final metrics on train and test, plus 5 generated images per model.
    `sweep.sh` submits this step automatically after the training jobs. You can also rerun it any time.
 
-Results land in `outputs/<experiment>/plots/` (smoke tests: `outputs/smoke_<axis>/plots_<value>/`).
+Results land in the job's `plots/` folder, e.g. `output/sweep/sweep_arch_812400/plots/`.
+The sweep prints the folder and job id when you submit it.
 Every figure is titled from the runs' saved settings: what is being compared, each model's value
 (with parameter count for sizes), and the settings held fixed (other axes, steps, FID sample count).
 
@@ -174,18 +217,16 @@ in the sweep in the order you want them on the plots.
 
 ```bash
 python -m src.unet --list                       # every size + its parameter count (no GPU needed)
-sbatch jobs/smoke_arch.sh                       # one small model -> outputs/smoke_arch/plots_small/
-sbatch jobs/smoke_arch.sh --arch tiny --arch_config configs/my_sizes.yaml   # -> outputs/smoke_arch/plots_tiny/
-bash jobs/sweep.sh arch small med large         # -> outputs/arch/{small,med,large}, plots in outputs/arch/plots/
+sbatch jobs/smoke_arch.sh                       # one small model -> output/smoke/smoke_arch_<job id>/small/
+sbatch jobs/smoke_arch.sh --arch tiny --arch_config configs/my_sizes.yaml
+bash jobs/sweep.sh arch small med large         # -> output/sweep/sweep_arch_<job id>/{small,med,large}/
 
 # your own sizes: add them to the YAML, or keep them in a separate file
 bash jobs/sweep.sh arch tiny small xl -- --arch_config configs/my_sizes.yaml
 ```
 
 `large` is about 30x the parameters of `small` and much slower per step. If it hits the 4-hour limit,
-resubmit the same command and it resumes from its checkpoint:
-`sbatch jobs/train_single.sh --experiment arch --run_name large --arch large`, then
-`sbatch jobs/eval_plots.sh --experiment arch`.
+continue it with `bash jobs/resume.sh <sweep job id> large`; that also re-makes the sweep's plots.
 
 ### 2. Probability path
 
@@ -196,7 +237,7 @@ bash jobs/sweep.sh path linear cosine vp
 
 Note that the flow matching **loss is not comparable across paths**, because each path has a different
 regression target. Compare paths with FID/KID and the image grid. Also try fewer sampling steps
-(`python -m src.evaluate --run_dir outputs/path/linear --sample_steps 10`): straighter paths should degrade less.
+(`python -m src.evaluate --run_dir output/sweep/sweep_path_<job id>/linear --sample_steps 10`): straighter paths should degrade less.
 
 ### 3. Data pairing (coupling)
 
@@ -225,7 +266,6 @@ the budget, e.g. compare paths on a medium model with OT coupling:
 
 ```bash
 bash jobs/sweep.sh path linear cosine vp -- --arch med --coupling ot --steps 40000
-EXP_NAME=path_med bash jobs/sweep.sh path linear cosine vp -- --arch med   # separate results folder
 bash jobs/sweep.sh coupling independent ot -- --arch large --path cosine
 bash jobs/sweep.sh ema 0 0.99 0.999 0.9999 -- --arch tiny --arch_config configs/my_sizes.yaml
 bash jobs/sweep.sh arch small med large -- --path cosine --coupling ot --ema_decay 0.999
@@ -241,8 +281,8 @@ for all options (learning rate, batch size, `--sigma_min`, sampling steps, `--n_
 Train one model by hand:
 
 ```bash
-sbatch jobs/train_single.sh --experiment mytest --run_name try1 --arch med --path cosine --coupling ot --ema_decay 0.9999
-sbatch jobs/eval_plots.sh --experiment mytest
+sbatch jobs/train_single.sh --run_name try1 --arch med --path cosine --coupling ot --ema_decay 0.9999
+sbatch jobs/eval_plots.sh --job_id <that job's id>        # -> output/single/single_<job id>/plots/
 ```
 
 ## Metrics
@@ -260,7 +300,7 @@ asks "does it look like unseen gameplay?". A model that memorises frames looks m
 than test. The Inception weights download from GitHub the first time (about 90 MB). If a compute node
 has no internet, run any evaluation once on a login node, or pass `--no_fid`.
 
-To re-evaluate with more samples: `python -m src.evaluate --run_dir outputs/arch/med --n_gen 5000`
+To re-evaluate with more samples: `python -m src.evaluate --run_dir output/sweep/sweep_arch_<job id>/med --n_gen 5000`
 (inside a GPU job), then rerun `jobs/eval_plots.sh`.
 
 ## Local testing without a GPU or Hugging Face
@@ -268,8 +308,8 @@ To re-evaluate with more samples: `python -m src.evaluate --run_dir outputs/arch
 ```bash
 pip install -r requirements.txt
 python -m src.prepare_data --source fake --n_fake 600 --image_size 32 --out_dir /tmp/fake
-python -m src.train --data_dir /tmp/fake --experiment t --steps 200 --batch_size 32 --n_gen 64 --sample_steps 10
-python -m src.plot --experiment t
+python -m src.train --data_dir /tmp/fake --steps 200 --batch_size 32 --n_gen 64 --sample_steps 10
+python -m src.plot --group_dir output/single/single_local<date-time>   # the folder train.py printed
 ```
 
 ## Learning resources

@@ -5,7 +5,25 @@ The rows are consecutive frames from Mario gameplay recordings, so neighbouring 
 identical images.
 
 Nothing big is committed here. `src/prepare_data.py` (or `sbatch jobs/prepare_data.sh`) builds
-everything into `data/processed/`, which is git-ignored.
+each version of the data into its own git-ignored folder named after its size and resize filter:
+
+```bash
+sbatch jobs/prepare_data.sh                                    # -> data/processed_64_box/   (the default)
+sbatch jobs/prepare_data.sh --image_size 128                   # -> data/processed_128_box/
+sbatch jobs/prepare_data.sh --image_size 128 --resize_filter nearest   # -> data/processed_128_nearest/
+```
+
+Training uses `data/processed_64_box` unless you pass `--data_dir`, e.g.
+`bash jobs/sweep.sh arch small_128 med_128 -- --data_dir data/processed_128_box`.
+The model is built for whatever image size that folder holds (see "Image size and the model" below).
+
+**Hugging Face is only downloaded once.** The first run saves the kept frames (every 10th) at their
+original resolution in `data/raw/`. Every later run with a different `--image_size`, `--resize_filter`
+or split settings reuses that file and needs no network (the log says "using cached frames"). A different
+`--every`, `--order_column` or `--max_frames` makes a new cache file. `--refresh_raw` forces a fresh
+download. The cache is roughly 0.2 MB per frame (a few GB for tens of thousands of frames). Delete
+`data/raw/` whenever you like; it is rebuilt on the next run.
+(Data built before this change sits in `data/processed/`: 64px, bicubic. It still works with `--data_dir data/processed`.)
 
 ## What the preprocessing does
 
@@ -15,9 +33,14 @@ everything into `data/processed/`, which is git-ignored.
    The detected schema is saved to `summary.json`, so check it after the first run.
 2. **Keep every 10th frame** (`--every 10`). This drops most of the near-duplicate frames.
    `original_index` in `splits.csv` records which raw row each kept frame came from.
-3. **Resize to 64x64 RGB** (`--image_size 64`) with bicubic resampling. Frames are squashed, not
-   cropped, so the whole screen is kept. 64x64 keeps training affordable on one GPU. Use 32 for
-   very fast experiments, or 128 if you have the GPU hours.
+3. **Resize to N×N RGB** (`--image_size`, default 64) with `--resize_filter` (default `box`).
+   Frames are squashed to a square, not cropped, so the whole screen is kept.
+   * `box` averages each block of source pixels evenly, and `nearest` keeps exact pixel colours, so both keep
+     the hard edges of pixel art. `bicubic`, `lanczos` and `bilinear` smooth them; bicubic was the old
+     default and made frames visibly soft, which also caps how sharp any model's samples can be.
+   * 64 keeps training affordable on one GPU; 128 shows much more detail (240 → 120 rows is an exact
+     halving of the original ~256×240 frame) at about 4× the compute per step; 32 is for very fast tests.
+   * See [Pillow's resampling filters](https://pillow.readthedocs.io/en/stable/handbook/concepts.html#filters).
 4. **Split train/test by contiguous blocks** (`--split_mode block`, the default):
    * The kept frames are cut into blocks of 50 kept frames (`--block_size 50`, which is 500 raw
      frames of gameplay).
@@ -30,20 +53,38 @@ everything into `data/processed/`, which is git-ignored.
 5. **No horizontal flip augmentation by default.** Mario scrolls left to right, so flipped
    frames are not realistic. `--hflip` turns it on in `src/train.py` if you want to try it.
 
-## Files produced in `data/processed/`
+## Files produced in `data/processed_<size>_<filter>/`
 
 | File | Contents |
 |---|---|
-| `train.npy` | `uint8` array `(N_train, 64, 64, 3)` |
-| `test.npy` | `uint8` array `(N_test, 64, 64, 3)` |
+| `train.npy` | `uint8` array `(N_train, size, size, 3)` |
+| `test.npy` | `uint8` array `(N_test, size, size, 3)` |
 | `splits.csv` | `kept_index, original_index, block, split`, one row per kept frame |
 | `summary.json` | settings, counts (`n_kept`, `n_train`, `n_test`), original frame size, detected schema |
 | `preview.png` | 16 evenly spaced kept frames, to sanity-check what the model will see |
 
 Everyone who runs `prepare_data` with the same arguments and seed gets the same split, so you and
-your partner can each build it locally. Re-running overwrites `data/processed/`.
+your partner can each build it locally. The split depends only on the frames and the split settings,
+not on the size or filter, so the 64px and 128px versions use the same train/test frames.
+Re-running with the same settings overwrites that one folder.
+
+## Image size and the model
+
+No code changes are needed: training reads the image size from `--data_dir` and builds the U-Net for it.
+What changes is the *shape* of a given size name (see [configs/README.md](../configs/README.md)):
+
+* Each `ch_mult` entry halves the image once. `med` (`[1, 2, 2, 2]`) goes 64 → 32 → 16 → 8 on 64px data
+  but 128 → 64 → 32 → 16 on 128px data, so its deepest level sees less of the screen at a time. The
+  `*_128` sizes in `configs/arch_sizes.yaml` add one level so they have the same shape on 128px data.
+  `python -m src.unet --list --image_size 128` shows every size's levels and parameter count.
+* `attn_res` is in pixels of the feature map, so `[16]` means "the 16×16 level" at any image size, and a
+  value the network never reaches is skipped with a warning.
+* The image size must halve cleanly once per extra level (e.g. 64 or 128 with up to 5 levels); otherwise
+  the model stops with a clear message.
+* Only compare FID/KID between runs on the same image size. The plot titles show each job's data size and filter.
+* 128px uses about 4× the memory per image: big sizes may need `--batch_size 64`.
 
 ## Offline testing
 
 `python -m src.prepare_data --source fake --n_fake 2000` writes synthetic "side-scroller" frames
-with the same file layout. It is only for checking the code runs without Hugging Face access.
+with the same file layout (into `data/processed_<size>_<filter>_fake/`). It is only for checking the code runs without Hugging Face access.

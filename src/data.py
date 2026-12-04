@@ -12,8 +12,22 @@ def load_split(data_dir: str | Path, split: str) -> np.ndarray:
     """uint8 array (N, H, W, 3)."""
     path = Path(data_dir) / f"{split}.npy"
     if not path.exists():
-        raise FileNotFoundError(f"{path} not found. Run `python -m src.prepare_data` (or jobs/prepare_data.sh) first.")
+        have = sorted(str(d) for d in Path("data").glob("processed*") if (d / "train.npy").exists())
+        raise FileNotFoundError(
+            f"{path} not found. Build it with `sbatch jobs/prepare_data.sh` (see data/README.md), or point "
+            f"--data_dir at an existing folder: {', '.join(have) if have else 'none found under data/'}")
     return np.load(path)
+
+
+def data_info(data_dir: str | Path) -> dict:
+    """image size / filter / counts from the folder's summary.json (empty dict if missing)."""
+    import json
+
+    p = Path(data_dir) / "summary.json"
+    if not p.exists():
+        return {}
+    s = json.loads(p.read_text())
+    return {k: s.get(k) for k in ("image_size", "resize_filter", "every", "n_train", "n_test")}
 
 
 def to_tensor(imgs: np.ndarray) -> torch.Tensor:

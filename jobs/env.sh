@@ -18,10 +18,12 @@ export HF_HOME=${HF_HOME:-$PWD/data/hf_cache}
 export PYTHONUNBUFFERED=1
 mkdir -p logs
 
-# Where trained models, metrics and plots go. Defaults to your CHPC scratch space
-# (lots of room, but CHPC purges files untouched for ~60 days: copy results you need to keep).
-# A symlink ./outputs -> $CFM_OUTPUT_DIR is made so the paths in the README just work.
-source jobs/output_dir.sh
+# Where models, metrics and plots go: <output root>/output/...  The output root is
+# --output_root DIR if the job was given one, else $CFM_OUTPUT_ROOT (jobs/cluster.env), else the repo.
+# Call as `source jobs/env.sh "$@"` so it can see --output_root.
+source jobs/args.sh
+set_output_root "$@"
+echo "== output root: $CFM_OUTPUT_ROOT/output"
 
 echo "== $(date) | job ${SLURM_JOB_ID:-local} on $(hostname) | python: $(which python)"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || echo "no GPU visible"
