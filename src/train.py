@@ -29,11 +29,10 @@ import math
 import time
 from pathlib import Path
 
-import numpy as np
 import torch
-from PIL import Image
 
 from .data import InfiniteLoader, load_split, to_tensor
+from .grid import save_image_grid
 from .flow import EMA, build_path, cfm_loss, sample, to_uint8
 from .unet import DEFAULT_ARCH_CONFIG, build_unet, count_params, resolve_arch
 
@@ -91,15 +90,6 @@ def build_model_from_cfg(cfg: dict):
     """Rebuild the network from a run's config. Uses the size settings saved in the run
     (cfg["arch_params"]), so it still works if the YAML is edited later."""
     return build_unet(cfg["arch_params"], cfg["image_size"])
-
-
-def save_grid(imgs_u8: np.ndarray, path: Path, ncol: int = 8):
-    rows = []
-    for i in range(0, len(imgs_u8), ncol):
-        row = list(imgs_u8[i:i + ncol])
-        row += [np.zeros_like(imgs_u8[0])] * (ncol - len(row))
-        rows.append(np.concatenate(row, axis=1))
-    Image.fromarray(np.concatenate(rows, axis=0)).save(path)
 
 
 def main(argv=None):
@@ -202,7 +192,7 @@ def main(argv=None):
         if step % args.sample_every == 0 or step == args.steps:
             imgs = sample(eval_model(), 16, (3, image_size, image_size), path,
                           steps=args.sample_steps, device=device, seed=0)
-            save_grid(to_uint8(imgs), run_dir / "progress" / f"step_{step:06d}.png")
+            save_image_grid(to_uint8(imgs), run_dir / "progress" / f"step_{step:06d}.png", ncol=8)
             model.train()
 
         if step % args.ckpt_every == 0 or step == args.steps:

@@ -215,10 +215,8 @@ def main():
 
     # A small preview so you can eyeball what the model will see.
     preview = imgs[np.linspace(0, len(imgs) - 1, num=min(16, len(imgs))).astype(int)]
-    rows = [np.concatenate(list(preview[i:i + 8]), axis=1) for i in range(0, len(preview), 8)]
-    if len(rows) > 1 and rows[-1].shape != rows[0].shape:
-        rows = rows[:-1]
-    Image.fromarray(np.concatenate(rows, axis=0)).save(out / "preview.png")
+    from .grid import save_image_grid
+    save_image_grid(preview, out / "preview.png", ncol=8)
 
     print(json.dumps({k: v for k, v in summary.items() if k != "schema"}, indent=2))
     print(f"[prepare_data] wrote {out}/train.npy, test.npy, splits.csv, summary.json, preview.png")

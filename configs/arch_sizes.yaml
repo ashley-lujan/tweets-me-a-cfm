@@ -40,3 +40,10 @@ sizes:
     num_res_blocks: 3
     attn_res: [16, 16, 8]
     dropout: 0.1
+  
+  test:                  # ~37M parameters
+    base_ch: 256
+    ch_mult: [1, 2, 2, 2, 2, 2]
+    num_res_blocks: 2
+    attn_res: [64, 16]
+    dropout: 0.1

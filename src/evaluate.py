@@ -29,9 +29,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image
 
 from .data import load_split, to_tensor
+from .grid import save_image_grid
 from .flow import build_path, cfm_loss, sample, to_uint8
 
 
@@ -110,7 +110,7 @@ def evaluate_run(run_dir, model=None, n_gen=None, sample_steps=None, no_fid=Fals
     # 5 fixed-seed images for the comparison grid
     five = to_uint8(sample(model, 5, img_shape, path, steps=sample_steps, device=device, seed=0))
     np.save(run_dir / "samples_5.npy", five)
-    Image.fromarray(np.concatenate(list(five), axis=1)).save(run_dir / "samples_5.png")
+    save_image_grid(five, run_dir / "samples_5.png", ncol=5)
 
     if not no_fid:
         print(f"[evaluate] generating {n_gen} images for FID/KID ...", flush=True)
