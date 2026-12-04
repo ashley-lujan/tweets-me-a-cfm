@@ -119,8 +119,11 @@ class AttnBlock(nn.Module):
     def forward(self, x):
         B, C, H, W = x.shape
         q, k, v = self.qkv(self.norm(x)).reshape(B, 3, self.heads, C // self.heads, H * W).unbind(1)
-        # (B, heads, HW, d)
-        out = F.scaled_dot_product_attention(q.transpose(-1, -2), k.transpose(-1, -2), v.transpose(-1, -2))
+        # -> (B, heads, HW, d). .contiguous() matters: the fused CUDA attention kernels need aligned
+        # memory, and a transposed view with a tiny HW (e.g. 2x2 = 4 tokens in a deep U-Net's middle)
+        # fails with "query is not correctly aligned (strideM)".
+        q, k, v = (t.transpose(-1, -2).contiguous() for t in (q, k, v))
+        out = F.scaled_dot_product_attention(q, k, v)
         out = out.transpose(-1, -2).reshape(B, C, H, W)
         return x + self.proj(out)
 
@@ -169,6 +172,14 @@ class UNet(nn.Module):
                 self.up.append(nn.ModuleList(blocks))
 
         self.out = nn.Sequential(norm(ch), nn.SiLU(), nn.Conv2d(ch, in_ch, 3, padding=1))
+
+        reached = [image_size // 2 ** i for i in range(len(ch_mult))]
+        unused = [r for r in attn_res if r not in reached]
+        if unused:
+            print(f"[unet] warning: attn_res {unused} never reached (resolutions are {reached}); ignored")
+        if any(r >= 32 for r in attn_res if r in reached):
+            print(f"[unet] warning: attention at {[r for r in attn_res if r >= 32]}px is very memory-hungry "
+                  f"(cost grows with (pixels)^2 = {max(attn_res) ** 4:,} scores per head per image)")
         nn.init.zeros_(self.out[-1].weight)
         nn.init.zeros_(self.out[-1].bias)
 
