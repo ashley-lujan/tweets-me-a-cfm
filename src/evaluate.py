@@ -127,7 +127,7 @@ def evaluate_run(run_dir, model=None, n_gen=None, sample_steps=None, no_fid=Fals
 
     metrics.update({
         "run_name": cfg["run_name"], "experiment": cfg["experiment"],
-        "arch": cfg["arch"], "path": cfg["path"], "coupling": cfg["coupling"], "ema_decay": cfg["ema_decay"],
+        "arch": cfg["arch"], "arch_params": cfg.get("arch_params"), "path": cfg["path"], "coupling": cfg["coupling"], "ema_decay": cfg["ema_decay"],
         "params": cfg.get("params"), "steps": cfg["steps"], "n_gen": n_gen, "sample_steps": sample_steps,
         "evaluated_weights": "ema" if use_ema and cfg["ema_decay"] > 0 else "raw",
     })

@@ -6,10 +6,14 @@ of Utah CHPC cluster, and for comparing four design choices:
 
 | Experiment axis | Flag in `src/train.py` | Variants |
 |---|---|---|
-| Architecture size | `--arch` | `small` (1.1M params), `med` (9M), `large` (37M) |
+| Architecture size | `--arch <name>` (+ `--arch_config <yaml>`) | any size name in [`configs/arch_sizes.yaml`](configs/arch_sizes.yaml); ships with `small` (1.1M params), `med` (9M), `large` (37M) |
 | Probability (velocity) path | `--path` | `linear` (rectified flow / CondOT), `cosine` (trig. VP), `vp` (DDPM-style VP) |
 | Data pairing (coupling) | `--coupling` | `independent` (a.k.a. `uniform`), `ot` (minibatch optimal transport) |
 | EMA of weights | `--ema_decay` | any float, `0` = off (e.g. `0 0.99 0.999 0.9999`) |
+
+Architecture sizes are named entries in a YAML file, so you can add your own (`tiny`, `xl`, `a`, ...)
+and use them in any experiment. **[configs/README.md](configs/README.md) explains the size fields, how to
+make a model wider or deeper, and has examples.**
 
 Defaults when an axis is not being varied: `--arch small --path linear --coupling independent --ema_decay 0.999`,
 20k steps, batch 128, lr 2e-4, 64x64 images.
@@ -17,11 +21,12 @@ Defaults when an axis is not being varied: `--arch small --path linear --couplin
 ## Repository layout
 
 ```
+configs/   arch_sizes.yaml: the named U-Net sizes; README.md: how width/depth map to its fields
 data/      README.md explains the every-10th-frame subsampling and the block train/test split
            processed/ (git-ignored) is where train.npy / test.npy / splits.csv are written
 src/
   prepare_data.py   download, keep every 10th frame, resize, split
-  unet.py           U-Net velocity model + small/med/large presets
+  unet.py           U-Net velocity model built from a named size; `python -m src.unet` lists sizes
   flow.py           probability paths, couplings (independent / OT), EMA, CFM loss, ODE sampler
   train.py          train ONE model (all four axes are CLI flags); resumable
   evaluate.py       final metrics (loss, FID, KID on train and test) + 5 sample images
@@ -69,6 +74,39 @@ sbatch jobs/prepare_data.sh                    # builds data/processed/  (check 
 
 Always submit jobs **from the repo root**; the scripts use paths relative to it.
 
+### Entering the conda environment in your own terminal
+
+You don't need this to submit jobs, because every job activates the environment itself (`jobs/env.sh`).
+You do need it to run Python by hand, e.g. `python -m src.unet --list`. In conda, "entering" an
+environment means activating it. It stays active in that terminal until you leave it or log out.
+
+```bash
+module load miniforge3              # makes the `conda` command available
+eval "$(conda shell.bash hook)"     # lets `conda activate` work in this shell
+conda activate cfm                  # enter the env: your prompt now starts with (cfm)
+which python                        # should point inside the cfm env
+conda deactivate                    # leave it again
+```
+
+* Without the `eval` line, `conda activate` often fails with "your shell has not been properly
+  configured". Running `conda init bash` once saves that setup in your `~/.bashrc`, and after that
+  `module load miniforge3` plus `conda activate cfm` is enough.
+* If `module load miniforge3` fails, run `module spider miniforge` to find the exact name on CHPC.
+* If you picked another env name (`CFM_CONDA_ENV` in `jobs/cluster.env`), use it instead of `cfm`.
+
+The commands above put you on a **login node** (no GPU, light work only). To try things on a GPU
+interactively, request an interactive session first, then activate the env on the node you get:
+
+```bash
+salloc --account=cs6966 --partition=coe-gpu-class-grn --qos=coe-gpu-students-grn \
+       --gres=gpu:1 --cpus-per-task=4 --mem=16G --time=01:00:00
+module load miniforge3 && eval "$(conda shell.bash hook)" && conda activate cfm
+nvidia-smi                          # check the GPU is visible
+```
+
+More: [CHPC Python/conda guide](https://www.chpc.utah.edu/documentation/software/python-anaconda.php),
+[conda: managing environments](https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html).
+
 ### Where trained models are saved
 
 Every run saves its models to **scratch**, not your home directory:
@@ -114,11 +152,15 @@ look right and the train/test counts make sense. If it fails to find the image c
 Every experiment follows the same three steps:
 
 1. **Smoke test** (one quick model, ~5k steps) to check the pipeline and see what the analysis looks like.
+   Pass a different value to try it (e.g. `sbatch jobs/smoke_path.sh --path vp`); each value gets its
+   own run folder and `plots_<value>/`, and only that one model is plotted.
 2. **Sweep**: train one full model per variant.
 3. **Plots**: bar charts of final metrics on train and test, plus 5 generated images per model.
    `sweep.sh` submits this step automatically after the training jobs. You can also rerun it any time.
 
-Results land in `outputs/<experiment>/plots/`:
+Results land in `outputs/<experiment>/plots/` (smoke tests: `outputs/smoke_<axis>/plots_<value>/`).
+Every figure is titled from the runs' saved settings: what is being compared, each model's value
+(with parameter count for sizes), and the settings held fixed (other axes, steps, FID sample count).
 
 * `metrics_bars.png`: one panel per metric (flow matching loss, FID, KID), with a train bar and a test bar for each model
 * `samples_grid.png`: one row per model, 5 images each, from the same noise seeds so rows are comparable
@@ -127,9 +169,17 @@ Results land in `outputs/<experiment>/plots/`:
 
 ### 1. Architecture size
 
+Sizes come from `configs/arch_sizes.yaml` (see [configs/README.md](configs/README.md)). List the names
+in the sweep in the order you want them on the plots.
+
 ```bash
-sbatch jobs/smoke_arch.sh                       # one small model -> outputs/smoke_arch/plots/
+python -m src.unet --list                       # every size + its parameter count (no GPU needed)
+sbatch jobs/smoke_arch.sh                       # one small model -> outputs/smoke_arch/plots_small/
+sbatch jobs/smoke_arch.sh --arch tiny --arch_config configs/my_sizes.yaml   # -> outputs/smoke_arch/plots_tiny/
 bash jobs/sweep.sh arch small med large         # -> outputs/arch/{small,med,large}, plots in outputs/arch/plots/
+
+# your own sizes: add them to the YAML, or keep them in a separate file
+bash jobs/sweep.sh arch tiny small xl -- --arch_config configs/my_sizes.yaml
 ```
 
 `large` is about 30x the parameters of `small` and much slower per step. If it hits the 4-hour limit,
@@ -176,7 +226,14 @@ the budget, e.g. compare paths on a medium model with OT coupling:
 ```bash
 bash jobs/sweep.sh path linear cosine vp -- --arch med --coupling ot --steps 40000
 EXP_NAME=path_med bash jobs/sweep.sh path linear cosine vp -- --arch med   # separate results folder
+bash jobs/sweep.sh coupling independent ot -- --arch large --path cosine
+bash jobs/sweep.sh ema 0 0.99 0.999 0.9999 -- --arch tiny --arch_config configs/my_sizes.yaml
+bash jobs/sweep.sh arch small med large -- --path cosine --coupling ot --ema_decay 0.999
 ```
+
+Any size name from the YAML works with `--arch` in every experiment, not only the architecture one.
+Each run's `config.json` stores the size name *and* its full settings (`arch_params`), so a run stays
+reproducible and loadable even if someone edits the YAML later.
 
 Use the same extra arguments for every model you want to compare. Run `python -m src.train --help`
 for all options (learning rate, batch size, `--sigma_min`, sampling steps, `--n_gen`, ...).

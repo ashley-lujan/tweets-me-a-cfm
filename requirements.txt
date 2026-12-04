@@ -8,3 +8,4 @@ matplotlib
 torchmetrics>=1.3
 torch-fidelity   # backend torchmetrics uses for FID/KID Inception features
 tqdm
+pyyaml          # configs/arch_sizes.yaml

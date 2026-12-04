@@ -1,0 +1,42 @@
+# Named U-Net sizes. Pass any name under `sizes` to training as:  --arch <name>
+# Use another file with:  --arch_config configs/<file>.yaml
+# Any field a size leaves out is taken from `defaults`.
+# See configs/README.md for what each field does and how to make a model wider or deeper.
+# Check parameter counts without training:  python -m src.unet --list
+
+defaults:
+  base_ch: 64             # WIDTH: channels at full resolution
+  ch_mult: [1, 2, 2, 2]   # WIDTH per level (x base_ch); its LENGTH = number of resolution levels (DEPTH)
+  num_res_blocks: 2       # DEPTH: residual blocks per resolution level
+  attn_res: [16]          # resolutions (in pixels) that get self-attention; [] = none
+  num_heads: 4            # attention heads (base_ch * ch_mult must be divisible by this)
+  dropout: 0.1
+
+sizes:
+  small:                  # ~1.1M parameters at 64x64
+    base_ch: 32
+    ch_mult: [1, 2, 2]
+    num_res_blocks: 1
+    attn_res: [16]
+    dropout: 0.0
+
+  med:                    # ~9.0M parameters (identical to `defaults`)
+    base_ch: 64
+    ch_mult: [1, 2, 2, 2]
+    num_res_blocks: 2
+    attn_res: [16]
+    dropout: 0.1
+
+  large:                  # ~37M parameters
+    base_ch: 128
+    ch_mult: [1, 2, 2, 2]
+    num_res_blocks: 2
+    attn_res: [16, 8]
+    dropout: 0.1
+  
+  test_ashley:
+    base_ch: 128
+    ch_mult: [1, 2, 2, 2]
+    num_res_blocks: 3
+    attn_res: [16, 16, 8]
+    dropout: 0.1

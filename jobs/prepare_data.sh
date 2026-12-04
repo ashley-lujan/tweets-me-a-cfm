@@ -18,4 +18,4 @@
 # Download FeiyanZhou/mario_data, keep every 10th frame, resize to 64x64, block train/test split.
 # Extra args go to src/prepare_data.py, e.g.  sbatch jobs/prepare_data.sh --every 5 --image_size 32
 source jobs/env.sh
-python -m src.prepare_data "$@"
+python -m src.prepare_data 

@@ -19,9 +19,18 @@
 # Trains one quick, okay-ish model (5k steps) and makes the same plots a full sweep
 # would, but for this single model, so you can see what the analysis looks like.
 #   sbatch jobs/smoke_coupling.sh                  (extra args go to src/train.py)
+#   sbatch jobs/smoke_coupling.sh --coupling <value>    (try another value; its run folder and plots_<value>/ are named after it)
 source jobs/env.sh
+# Work out which run this job trains (the last --coupling / --run_name you passed wins), so the
+# plots show only that one model.
+RUN=ot; prev=""
+for x in "$@"; do
+    case "$prev" in --coupling) RUN=$x ;; --run_name) RUN_NAME=$x ;; esac
+    prev=$x
+done
+RUN=${RUN_NAME:-$RUN}
 EXP=smoke_coupling
-python -m src.train --experiment "$EXP" --run_name ot --coupling ot \
-    --steps 5000 --sample_every 1000 --ckpt_every 1000 --n_gen 1000 "$@"
-python -m src.plot --experiment "$EXP"
-echo "Look at outputs/$EXP/plots/ (metrics_bars.png, samples_grid.png, loss_curves.png)"
+python -m src.train --experiment "$EXP" --run_name "$RUN" --coupling ot \
+    --steps 5000 --sample_every 1000 --ckpt_every 1000 --n_gen 1000 "$@" || exit 1
+python -m src.plot --experiment "$EXP" --axis coupling --runs "$RUN" --plots_name "plots_$RUN"
+echo "Look at outputs/$EXP/plots_$RUN/ (metrics_bars.png, samples_grid.png, loss_curves.png)"

@@ -45,6 +45,6 @@ for v in "${variants[@]}"; do
 done
 
 dep=$(IFS=:; echo "${ids[*]}")
-pid=$(sbatch --parsable --dependency=afterany:"$dep" jobs/eval_plots.sh --experiment "$exp" --runs "${variants[@]}")
+pid=$(sbatch --parsable --dependency=afterany:"$dep" jobs/eval_plots.sh --experiment "$exp" --axis "$axis" --runs "${variants[@]}")
 echo "plots job $pid will run after all training jobs finish -> outputs/$exp/plots/"
 echo "watch with: squeue -u \$USER"

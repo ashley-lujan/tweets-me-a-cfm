@@ -1,7 +1,7 @@
 """Train ONE flow matching model on the Mario frames.
 
 All four experiment axes are command-line flags:
-    --arch       small | med | large             (U-Net size, see src/unet.py)
+    --arch       any size name in configs/arch_sizes.yaml (U-Net size, see configs/README.md)
     --path       linear | cosine | vp            (probability path, see src/flow.py)
     --coupling   independent | ot                (noise/data pairing, see src/flow.py)
     --ema_decay  float, 0 = off (e.g. 0, 0.999, 0.9999)
@@ -35,7 +35,7 @@ from PIL import Image
 
 from .data import InfiniteLoader, load_split, to_tensor
 from .flow import EMA, build_path, cfm_loss, sample, to_uint8
-from .unet import ARCH_PRESETS, build_unet, count_params
+from .unet import DEFAULT_ARCH_CONFIG, build_unet, count_params, resolve_arch
 
 
 def parse_args(argv=None):
@@ -43,22 +43,19 @@ def parse_args(argv=None):
     # bookkeeping
     p.add_argument("--experiment", default="default", help="Groups runs: outputs/<experiment>/<run_name>")
     p.add_argument("--run_name", default=None, help="Defaults to a name built from the settings")
+    p.add_argument("--name_by", choices=["arch", "path", "coupling", "ema"], default=None,
+                   help="If --run_name is not given, name the run after this axis's value (used by the smoke jobs)")
     p.add_argument("--runs_dir", default=os.environ.get("CFM_OUTPUT_DIR", "outputs"),
                    help="Root output folder (default: $CFM_OUTPUT_DIR, set by jobs/env.sh to your scratch space)")
     p.add_argument("--data_dir", default="data/processed")
     p.add_argument("--seed", type=int, default=0)
     # ---- the four experiment axes ----
-    p.add_argument("--arch", choices=list(ARCH_PRESETS), default="small")
+    p.add_argument("--arch", default="small", help="A size NAME from --arch_config (see configs/README.md)")
+    p.add_argument("--arch_config", default=DEFAULT_ARCH_CONFIG, help="YAML file of named U-Net sizes")
     p.add_argument("--path", choices=["linear", "cosine", "vp"], default="linear")
     p.add_argument("--coupling", choices=["independent", "uniform", "ot"], default="independent")
     p.add_argument("--ema_decay", type=float, default=0.999, help="0 disables EMA")
     p.add_argument("--no_ema_warmup", action="store_true")
-    # optional architecture overrides (otherwise taken from the --arch preset)
-    p.add_argument("--base_ch", type=int, default=None)
-    p.add_argument("--ch_mult", type=int, nargs="+", default=None)
-    p.add_argument("--num_res_blocks", type=int, default=None)
-    p.add_argument("--attn_res", type=int, nargs="*", default=None)
-    p.add_argument("--dropout", type=float, default=None)
     # path option
     p.add_argument("--sigma_min", type=float, default=0.0, help="Linear path only: noise left at t=1")
     # optimisation
@@ -82,19 +79,18 @@ def parse_args(argv=None):
     a = p.parse_args(argv)
     if a.coupling == "uniform":
         a.coupling = "independent"
+    resolve_arch(a.arch, a.arch_config)  # fail fast on an unknown size name, before loading data
+    if a.run_name is None and a.name_by:
+        a.run_name = {"arch": a.arch, "path": a.path, "coupling": a.coupling, "ema": f"{a.ema_decay:g}"}[a.name_by]
     if a.run_name is None:
         a.run_name = f"{a.arch}_{a.path}_{a.coupling}_ema{a.ema_decay:g}"
     return a
 
 
 def build_model_from_cfg(cfg: dict):
-    return build_unet(
-        cfg["arch"], cfg["image_size"], base_ch=cfg.get("base_ch"),
-        ch_mult=tuple(cfg["ch_mult"]) if cfg.get("ch_mult") else None,
-        num_res_blocks=cfg.get("num_res_blocks"),
-        attn_res=tuple(cfg["attn_res"]) if cfg.get("attn_res") is not None else None,
-        dropout=cfg.get("dropout"),
-    )
+    """Rebuild the network from a run's config. Uses the size settings saved in the run
+    (cfg["arch_params"]), so it still works if the YAML is edited later."""
+    return build_unet(cfg["arch_params"], cfg["image_size"])
 
 
 def save_grid(imgs_u8: np.ndarray, path: Path, ncol: int = 8):
@@ -126,7 +122,7 @@ def main(argv=None):
     print(f"[train] device={device} train={tuple(train.shape)} test={tuple(test.shape)}", flush=True)
 
     # ---- model ----
-    cfg = vars(args) | {"image_size": image_size}
+    cfg = vars(args) | {"image_size": image_size, "arch_params": resolve_arch(args.arch, args.arch_config)}
     model = build_model_from_cfg(cfg).to(device)
     cfg["params"] = count_params(model)
     print(f"[train] arch={args.arch} params={cfg['params'] / 1e6:.2f}M path={args.path} "
@@ -143,6 +139,13 @@ def main(argv=None):
     ckpt_path = run_dir / "ckpt.pt"
     if ckpt_path.exists():
         ck = torch.load(ckpt_path, map_location=device)
+        old = ck.get("cfg", {})
+        changed = [k for k in ("arch_params", "path", "coupling", "ema_decay", "image_size")
+                   if k in old and old[k] != cfg[k]]
+        if changed:
+            raise SystemExit(
+                f"{run_dir} already holds a run with different settings ({', '.join(changed)}), so it can't "
+                f"be resumed with these. Use another --run_name / --experiment, or delete that folder.")
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
         sched.load_state_dict(ck["sched"])

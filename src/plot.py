@@ -31,8 +31,9 @@ import numpy as np  # noqa: E402
 TRAIN_C, TEST_C = "#257de0", "#f47230"
 TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
 METRICS = [("fm_loss", "Flow matching loss"), ("fid", "FID (lower is better)"), ("kid", "KID (lower is better)")]
-# Natural ordering of variants inside each axis, so bars read small -> large etc.
-ORDER = ["small", "med", "large", "linear", "cosine", "vp", "independent", "uniform", "ot"]
+# Natural ordering of variants inside each axis. Architecture sizes are ordered as they
+# appear in the arch config YAML (filled in by main()), then paths, then couplings.
+ORDER = ["linear", "cosine", "vp", "independent", "uniform", "ot"]
 
 
 def parse_args():
@@ -41,6 +42,11 @@ def parse_args():
     p.add_argument("--runs_dir", default=os.environ.get("CFM_OUTPUT_DIR", "outputs"),
                    help="Root output folder (default: $CFM_OUTPUT_DIR, set by jobs/env.sh to your scratch space)")
     p.add_argument("--runs", nargs="*", default=None, help="Run names to include, in this order")
+    p.add_argument("--plots_name", default="plots", help="Sub-folder of the experiment to write figures to")
+    p.add_argument("--axis", choices=list(AXES), default=None,
+                   help="Axis being compared (default: guessed from the experiment name or from the runs)")
+    p.add_argument("--arch_config", default=None,
+                   help="Arch size YAML, only used to order size names (default: configs/arch_sizes.yaml)")
     return p.parse_args()
 
 
@@ -65,7 +71,7 @@ def style(ax):
 
 def load_runs(exp_dir: Path, names):
     runs = []
-    candidates = names if names else sorted((d.name for d in exp_dir.iterdir() if d.is_dir() and d.name != "plots"),
+    candidates = names if names else sorted((d.name for d in exp_dir.iterdir() if d.is_dir() and not d.name.startswith("plots")),
                                             key=sort_key)
     for n in candidates:
         m = exp_dir / n / "metrics.json"
@@ -76,34 +82,90 @@ def load_runs(exp_dir: Path, names):
     return runs
 
 
-def bar_chart(runs, out: Path, experiment: str):
+# ---- labels and titles, built from each run's saved settings (metrics.json) ----
+# experiment axis -> (field in metrics.json, human title)
+AXES = {"arch": ("arch", "Architecture size"), "path": ("path", "Probability path"),
+        "coupling": ("coupling", "Data pairing"), "ema": ("ema_decay", "EMA decay")}
+
+
+def fmt_value(field: str, m: dict) -> str:
+    v = m.get(field)
+    if field == "arch":
+        return f"{v} ({(m.get('params') or 0) / 1e6:.2f}M)"
+    if field == "ema_decay":
+        return "0 (off)" if not v else f"{v:g}"
+    return str(v)
+
+
+def pick_axis(runs, experiment: str, axis: str | None):
+    """Which axis this plot compares: --axis, else the experiment name (arch, smoke_arch, ...),
+    else the one setting that differs between runs. None if it can't tell."""
+    if axis:
+        return axis
+    base = experiment.removeprefix("smoke_")
+    if base in AXES:
+        return base
+    differing = [a for a, (f, _) in AXES.items() if len({str(r[1].get(f)) for r in runs}) > 1]
+    return differing[0] if len(differing) == 1 else None
+
+
+def describe(runs, experiment: str, axis: str | None):
+    """Returns (labels per run, title line, settings line)."""
+    if axis:
+        field, axis_title = AXES[axis]
+        labels = [fmt_value(field, m) for _, m, _ in runs]
+        if len(set(labels)) < len(labels):  # same setting twice: fall back to run folder names
+            labels = [f"{n}: {l}" for (n, _, _), l in zip(runs, labels)]
+    else:
+        field, axis_title = None, "Runs"
+        labels = [n for n, _, _ in runs]
+    title = f"{experiment}  |  {axis_title}: {', '.join(labels)}"
+    parts = []
+    for a, (f, t) in AXES.items():
+        if f == field:
+            continue
+        vals = {fmt_value(f, m) for _, m, _ in runs}
+        parts.append(f"{t}: {vals.pop() if len(vals) == 1 else 'varies'}")
+    steps = {m.get("steps") for _, m, _ in runs}
+    parts.append(f"steps: {steps.pop() if len(steps) == 1 else 'varies'}")
+    n_gen = {m.get("n_gen") for _, m, _ in runs}
+    parts.append(f"FID/KID samples: {n_gen.pop() if len(n_gen) == 1 else 'varies'}")
+    return labels, title, "Fixed: " + "  ·  ".join(parts)
+
+
+def add_titles(fig, what: str, title: str, settings: str):
+    fig.suptitle(f"{what}  —  {title}\n{settings}", color=TEXT, fontsize=10.5, x=0.01, ha="left",
+                 linespacing=1.6)
+
+
+def bar_chart(runs, labels, title, settings, out: Path):
     metrics = [(k, t) for k, t in METRICS if any(k in r[1]["train"] for r in runs)]
-    names = [r[0] for r in runs]
-    x = np.arange(len(names))
+    x = np.arange(len(labels))
     w = 0.38
-    fig, axes = plt.subplots(1, len(metrics), figsize=(max(4.0, 1.3 * len(names) + 2) * len(metrics) / 1.6, 3.6),
+    fig, axes = plt.subplots(1, len(metrics), figsize=(max(11.0, (1.3 * len(labels) + 2) * len(metrics) / 1.6), 4.2),
                              squeeze=False)
-    for ax, (key, title) in zip(axes[0], metrics):
+    for ax, (key, mtitle) in zip(axes[0], metrics):
         tr = [r[1]["train"].get(key, np.nan) for r in runs]
         te = [r[1]["test"].get(key, np.nan) for r in runs]
         ax.bar(x - w / 2 - 0.01, tr, w, color=TRAIN_C, label="train set", edgecolor="white", linewidth=1)
         ax.bar(x + w / 2 + 0.01, te, w, color=TEST_C, label="test set", edgecolor="white", linewidth=1)
-        ax.set_title(title, color=TEXT, fontsize=11, loc="left")
-        ax.set_xticks(x, names, rotation=0 if len(names) < 5 else 30)
+        ax.set_title(mtitle, color=TEXT, fontsize=11, loc="left")
+        ax.set_xticks(x, labels, rotation=0 if len(labels) < 4 else 30, ha="center" if len(labels) < 4 else "right")
         style(ax)
     axes[0][0].legend(frameon=False, fontsize=9, labelcolor=TEXT)
-    fig.suptitle(f"Experiment: {experiment}", color=TEXT, fontsize=12, x=0.01, ha="left")
+    add_titles(fig, "Final metrics", title, settings)
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
 
 
-def samples_grid(runs, out: Path):
-    rows = [(n, np.load(d / "samples_5.npy")) for n, _, d in runs if (d / "samples_5.npy").exists()]
+def samples_grid(runs, labels, title, settings, out: Path):
+    rows = [(l, np.load(d / "samples_5.npy")) for (_, _, d), l in zip(runs, labels) if (d / "samples_5.npy").exists()]
     if not rows:
         return
-    fig, axes = plt.subplots(len(rows), 5, figsize=(5 * 1.4 + 1.2, len(rows) * 1.45 + 0.3), squeeze=False)
-    for i, (name, imgs) in enumerate(rows):
+    fig, axes = plt.subplots(len(rows), 5, figsize=(max(10.0, 5 * 1.4 + 2.4), len(rows) * 1.45 + 1.0),
+                             squeeze=False)
+    for i, (label, imgs) in enumerate(rows):
         for j in range(5):
             ax = axes[i][j]
             if j < len(imgs):
@@ -112,41 +174,44 @@ def samples_grid(runs, out: Path):
             ax.set_yticks([])
             for s in ax.spines.values():
                 s.set_visible(False)
-        axes[i][0].set_ylabel(name, rotation=0, ha="right", va="center", fontsize=10, color=TEXT)
+        axes[i][0].set_ylabel(label, rotation=0, ha="right", va="center", fontsize=10, color=TEXT)
+    add_titles(fig, "5 generated samples per model (same noise seeds)", title, settings)
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
 
 
-def loss_curves(runs, out: Path):
+def loss_curves(runs, labels, title, settings, out: Path):
     palette = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
-    fig, axes = plt.subplots(1, 2, figsize=(10, 3.6), sharey=True)
-    for i, (name, _, d) in enumerate(runs):
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), sharey=True)
+    for i, ((_, _, d), label) in enumerate(zip(runs, labels)):
         log = d / "log.csv"
         if not log.exists():
             continue
         rows = list(csv.DictReader(open(log)))
         c = palette[i % len(palette)]
         s = [int(r["step"]) for r in rows]
-        axes[0].plot(s, [float(r["train_loss"]) for r in rows], color=c, lw=1.5, label=name)
+        axes[0].plot(s, [float(r["train_loss"]) for r in rows], color=c, lw=1.5, label=label)
         vt = [(int(r["step"]), float(r["test_loss"])) for r in rows if r["test_loss"]]
         if vt:
-            axes[1].plot(*zip(*vt), color=c, lw=1.5, marker="o", ms=3, label=name)
+            axes[1].plot(*zip(*vt), color=c, lw=1.5, marker="o", ms=3, label=label)
     for ax, t in zip(axes, ["Training loss", "Test-set loss"]):
         ax.set_title(t, color=TEXT, fontsize=11, loc="left")
         ax.set_xlabel("step", color=TEXT2)
         style(ax)
     axes[1].legend(frameon=False, fontsize=9)
+    add_titles(fig, "Flow matching loss during training", title, settings)
     fig.tight_layout()
     fig.savefig(out, dpi=150)
     plt.close(fig)
 
 
-def table(runs, out_dir: Path):
-    cols = ["run", "params_M", "steps"] + [f"{s}_{k}" for k, _ in METRICS for s in ("train", "test")]
+def table(runs, labels, title, settings, out_dir: Path):
+    cols = ["run", "label", "arch", "path", "coupling", "ema_decay", "params_M", "steps"] + [f"{s}_{k}" for k, _ in METRICS for s in ("train", "test")]
     lines = []
-    for n, m, _ in runs:
-        row = {"run": n, "params_M": round((m.get("params") or 0) / 1e6, 2), "steps": m.get("steps")}
+    for (n, m, _), label in zip(runs, labels):
+        row = {"run": n, "label": label, "arch": m.get("arch"), "path": m.get("path"),
+               "coupling": m.get("coupling"), "ema_decay": m.get("ema_decay"), "params_M": round((m.get("params") or 0) / 1e6, 2), "steps": m.get("steps")}
         for k, _ in METRICS:
             for s in ("train", "test"):
                 v = m[s].get(k)
@@ -156,7 +221,7 @@ def table(runs, out_dir: Path):
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         w.writerows(lines)
-    md = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
+    md = [f"**{title}**", "", settings, "", "| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     md += ["| " + " | ".join(str(r[c]) for c in cols) + " |" for r in lines]
     (out_dir / "metrics_table.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))
@@ -164,16 +229,23 @@ def table(runs, out_dir: Path):
 
 def main():
     a = parse_args()
+    try:
+        from .unet import load_arch_sizes
+        ORDER[:0] = [n for n in load_arch_sizes(a.arch_config) if n not in ORDER]
+    except Exception as e:  # ordering is cosmetic; never fail plotting over it
+        print(f"[plot] could not read arch sizes for ordering ({e}); using name order")
     exp_dir = Path(a.runs_dir) / a.experiment
     runs = load_runs(exp_dir, a.runs)
     if not runs:
         raise SystemExit(f"No finished runs (with metrics.json) in {exp_dir}")
-    out = exp_dir / "plots"
+    out = exp_dir / a.plots_name
     out.mkdir(exist_ok=True)
-    bar_chart(runs, out / "metrics_bars.png", a.experiment)
-    samples_grid(runs, out / "samples_grid.png")
-    loss_curves(runs, out / "loss_curves.png")
-    table(runs, out)
+    labels, title, settings = describe(runs, a.experiment, pick_axis(runs, a.experiment, a.axis))
+    print(f"[plot] {title}\n[plot] {settings}")
+    bar_chart(runs, labels, title, settings, out / "metrics_bars.png")
+    samples_grid(runs, labels, title, settings, out / "samples_grid.png")
+    loss_curves(runs, labels, title, settings, out / "loss_curves.png")
+    table(runs, labels, title, settings, out)
     print(f"[plot] wrote figures to {out}/")
 
 

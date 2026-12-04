@@ -1,4 +1,4 @@
-"""A compact U-Net velocity network v_theta(x_t, t) with small / med / large presets.
+"""A compact U-Net velocity network v_theta(x_t, t) whose size comes from a YAML file.
 
 The design follows the DDPM U-Net (Ho et al. 2020), which is also what Lipman et al.
 (2023) and TorchCFM use for image flow matching:
@@ -7,24 +7,61 @@ The design follows the DDPM U-Net (Ho et al. 2020), which is also what Lipman et
   * self-attention at the lower resolutions
   * skip connections from the encoder to the decoder
 
-The ARCH_PRESETS dict is the "architecture size" experiment axis. Every value can also be
-overridden from the command line (see train.py: --base_ch, --ch_mult, ...).
+Sizes are NAMED entries in configs/arch_sizes.yaml (the "architecture size" experiment
+axis). Pick one with `--arch <name>`; see configs/README.md for how width/depth map to fields.
+
+    python -m src.unet --list                       # every size + parameter count
+    python -m src.unet --list --arch_config configs/other.yaml
 """
 
 from __future__ import annotations
 
+import argparse
 import math
+from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-ARCH_PRESETS = {
-    #            base channels, channel multiplier per level, res blocks per level, attention resolutions
-    "small": dict(base_ch=32, ch_mult=(1, 2, 2), num_res_blocks=1, attn_res=(16,), dropout=0.0),
-    "med": dict(base_ch=64, ch_mult=(1, 2, 2, 2), num_res_blocks=2, attn_res=(16,), dropout=0.1),
-    "large": dict(base_ch=128, ch_mult=(1, 2, 2, 2), num_res_blocks=2, attn_res=(16, 8), dropout=0.1),
-}
+DEFAULT_ARCH_CONFIG = str(Path(__file__).resolve().parent.parent / "configs" / "arch_sizes.yaml")
+ARCH_FIELDS = ("base_ch", "ch_mult", "num_res_blocks", "attn_res", "num_heads", "dropout")
+
+
+def load_arch_sizes(path: str | None = None) -> dict[str, dict]:
+    """Read the YAML and return {name: fully-resolved settings}, in file order."""
+    import yaml
+
+    path = path or DEFAULT_ARCH_CONFIG
+    with open(path) as f:
+        raw = yaml.safe_load(f) or {}
+    defaults = raw.get("defaults") or {}
+    sizes = raw.get("sizes") or {}
+    if not sizes:
+        raise ValueError(f"{path} has no entries under `sizes:`")
+    out = {}
+    for name, fields in sizes.items():
+        fields = fields or {}
+        unknown = set(fields) - set(ARCH_FIELDS)
+        if unknown:
+            raise ValueError(f"size '{name}' in {path} has unknown field(s) {sorted(unknown)}; "
+                             f"allowed: {list(ARCH_FIELDS)}")
+        cfg = {**defaults, **fields}
+        missing = [k for k in ARCH_FIELDS if k not in cfg]
+        if missing:
+            raise ValueError(f"size '{name}' in {path} is missing {missing} (and no default given)")
+        cfg["ch_mult"] = [int(m) for m in cfg["ch_mult"]]
+        cfg["attn_res"] = [int(r) for r in (cfg["attn_res"] or [])]
+        out[str(name)] = cfg
+    return out
+
+
+def resolve_arch(name: str, path: str | None = None) -> dict:
+    sizes = load_arch_sizes(path)
+    if name not in sizes:
+        raise SystemExit(f"--arch '{name}' is not in {path or DEFAULT_ARCH_CONFIG}. "
+                         f"Available sizes: {', '.join(sizes)}")
+    return sizes[name]
 
 
 def timestep_embedding(t: torch.Tensor, dim: int, max_period: float = 10000.0) -> torch.Tensor:
@@ -40,7 +77,11 @@ def timestep_embedding(t: torch.Tensor, dim: int, max_period: float = 10000.0) -
 
 
 def norm(ch: int) -> nn.GroupNorm:
-    return nn.GroupNorm(num_groups=min(32, ch // 4) if ch >= 8 else 1, num_channels=ch)
+    # Up to 32 groups (~4+ channels each), lowered until it divides ch, so any width works.
+    g = max(1, min(32, ch // 4))
+    while ch % g:
+        g -= 1
+    return nn.GroupNorm(num_groups=g, num_channels=ch)
 
 
 class ResBlock(nn.Module):
@@ -65,6 +106,8 @@ class ResBlock(nn.Module):
 
 class AttnBlock(nn.Module):
     def __init__(self, ch: int, heads: int = 4):
+        if ch % heads:
+            raise ValueError(f"attention channels {ch} not divisible by num_heads {heads}")
         super().__init__()
         self.norm = norm(ch)
         self.qkv = nn.Conv2d(ch, ch * 3, 1)
@@ -84,7 +127,7 @@ class AttnBlock(nn.Module):
 
 class UNet(nn.Module):
     def __init__(self, image_size=64, in_ch=3, base_ch=64, ch_mult=(1, 2, 2, 2), num_res_blocks=2,
-                 attn_res=(16,), dropout=0.1):
+                 attn_res=(16,), num_heads=4, dropout=0.1):
         super().__init__()
         emb_dim = base_ch * 4
         self.base_ch = base_ch
@@ -100,7 +143,7 @@ class UNet(nn.Module):
                 blocks = [ResBlock(ch, base_ch * mult, emb_dim, dropout)]
                 ch = base_ch * mult
                 if res in attn_res:
-                    blocks.append(AttnBlock(ch))
+                    blocks.append(AttnBlock(ch, num_heads))
                 self.down.append(nn.ModuleList(blocks))
                 chans.append(ch)
             if level != len(ch_mult) - 1:
@@ -109,7 +152,7 @@ class UNet(nn.Module):
                 res //= 2
 
         # ---- middle ----
-        self.mid = nn.ModuleList([ResBlock(ch, ch, emb_dim, dropout), AttnBlock(ch), ResBlock(ch, ch, emb_dim, dropout)])
+        self.mid = nn.ModuleList([ResBlock(ch, ch, emb_dim, dropout), AttnBlock(ch, num_heads), ResBlock(ch, ch, emb_dim, dropout)])
 
         # ---- decoder ----
         self.up = nn.ModuleList()
@@ -118,7 +161,7 @@ class UNet(nn.Module):
                 blocks = [ResBlock(ch + chans.pop(), base_ch * mult, emb_dim, dropout)]
                 ch = base_ch * mult
                 if res in attn_res:
-                    blocks.append(AttnBlock(ch))
+                    blocks.append(AttnBlock(ch, num_heads))
                 if level != 0 and i == num_res_blocks:
                     blocks.append(nn.Upsample(scale_factor=2, mode="nearest"))
                     blocks.append(nn.Conv2d(ch, ch, 3, padding=1))
@@ -151,11 +194,31 @@ class UNet(nn.Module):
         return self.out(h)
 
 
-def build_unet(arch: str, image_size: int, **overrides) -> UNet:
-    cfg = dict(ARCH_PRESETS[arch])
-    cfg.update({k: v for k, v in overrides.items() if v is not None})
-    return UNet(image_size=image_size, **cfg)
+def build_unet(arch_params: dict, image_size: int) -> UNet:
+    """arch_params: one resolved entry from load_arch_sizes()."""
+    p = dict(arch_params)
+    return UNet(image_size=image_size, base_ch=p["base_ch"], ch_mult=tuple(p["ch_mult"]),
+                num_res_blocks=p["num_res_blocks"], attn_res=tuple(p["attn_res"]),
+                num_heads=p["num_heads"], dropout=p["dropout"])
 
 
 def count_params(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
+
+
+def main():
+    ap = argparse.ArgumentParser(description="List the named sizes in an arch config with parameter counts.")
+    ap.add_argument("--arch_config", default=DEFAULT_ARCH_CONFIG)
+    ap.add_argument("--image_size", type=int, default=64)
+    ap.add_argument("--list", action="store_true", help="(default action) print every size")
+    a = ap.parse_args()
+    print(f"{a.arch_config}  (image_size={a.image_size})")
+    print(f"{'name':<14}{'params':>10}  base_ch  ch_mult        res_blocks  attn_res  heads  dropout")
+    for name, c in load_arch_sizes(a.arch_config).items():
+        n = count_params(build_unet(c, a.image_size))
+        print(f"{name:<14}{n / 1e6:>9.2f}M  {c['base_ch']:<7}  {str(c['ch_mult']):<13}  "
+              f"{c['num_res_blocks']:<10}  {str(c['attn_res']):<8}  {c['num_heads']:<5}  {c['dropout']}")
+
+
+if __name__ == "__main__":
+    main()
