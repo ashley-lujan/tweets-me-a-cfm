@@ -23,10 +23,11 @@
 #   sbatch jobs/smoke_arch.sh --output_root /scratch/general/vast/$USER/cfm
 # Continue it later with:  bash jobs/resume.sh <job id> -- --steps 10000
 source jobs/env.sh "$@"
-RUN=$(arg_value --arch small "$@")
+RUN=$(arg_value --arch large_128 "$@")
 RUN=$(arg_value --run_name "$RUN" "$@")
-GROUP="$CFM_OUTPUT_ROOT/output/smoke/smoke_arch_${SLURM_JOB_ID:-local$(date +%Y%m%d-%H%M%S)}"
-python -m src.train --run_dir "$GROUP/$RUN" --run_name "$RUN" --arch small \
-    --steps 5000 --sample_every 1000 --ckpt_every 1000 --n_gen 1000 "$@" || exit 1
+GROUP="$CFM_OUTPUT_ROOT/outputs/smoke/smoke_arch_${SLURM_JOB_ID:-local$(date +%Y%m%d-%H%M%S)}"
+python -m src.train --run_dir "$GROUP/$RUN" --run_name "$RUN" --arch large_128 \
+    --data_dir  /scratch/general/vast/u0973502/cfm/data/processed_128_box/ \
+    --steps 2000 --sample_every 1000 --ckpt_every 200 --n_gen 1000 "$@" || exit 1
 python -m src.plot --group_dir "$GROUP" --axis arch
 echo "Look at $GROUP/plots/ (metrics_bars.png, samples_grid.png, loss_curves.png)"

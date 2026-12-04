@@ -18,11 +18,30 @@ Training uses `data/processed_64_box` unless you pass `--data_dir`, e.g.
 The model is built for whatever image size that folder holds (see "Image size and the model" below).
 
 **Hugging Face is only downloaded once.** The first run saves the kept frames (every 10th) at their
-original resolution in `data/raw/`. Every later run with a different `--image_size`, `--resize_filter`
-or split settings reuses that file and needs no network (the log says "using cached frames"). A different
-`--every`, `--order_column` or `--max_frames` makes a new cache file. `--refresh_raw` forces a fresh
-download. The cache is roughly 0.2 MB per frame (a few GB for tens of thousands of frames). Delete
-`data/raw/` whenever you like; it is rebuilt on the next run.
+original resolution in `data/raw/frames_.../`, as small files of 500 frames (`shard_00000.npz`, ...)
+written while it downloads. A `done.json` file appears when the whole dataset is in. Every later run
+with a different `--image_size`, `--resize_filter` or split settings reuses that cache and needs no
+network (the log says "reading complete cache"). A different `--every` or `--order_column` makes a new
+cache folder. `--refresh_raw` deletes it and downloads again. The cache is roughly 0.2 MB per frame (a
+few GB for tens of thousands of frames). Delete `data/raw/` whenever you like; it is rebuilt on the next run.
+
+### If the job dies part-way (out of memory, time limit, scancel)
+
+Nothing is lost and nothing has to be re-downloaded:
+
+* **The output folder is already usable.** Every `--save_every` kept frames (default 2000) the job
+  rewrites `train.npy`, `test.npy`, `splits.csv`, `summary.json` and `preview.png` with all the frames
+  so far. Each file is written to a temporary name and then renamed, so a kill never leaves a
+  half-written file. `summary.json` has `"complete": false` and `last_original_index` until the full
+  dataset is done.
+* **Rerun the same command to continue.** It reads the cached shards (log: "reading PARTIAL cache"),
+  then resumes after the last cached frame. Hugging Face streaming still has to read past the
+  earlier rows to get there, but it doesn't decode or keep them.
+* **Or stop downloading:** `--cached_only` builds the folder from exactly what is cached and never
+  touches the network. Good when you decide the frames you have are enough.
+
+Memory stays small: the job keeps at most 500 full-size frames, plus every frame at the final size
+(about 0.3 GB for 25k frames at 64px, 1.2 GB at 128px).
 (Data built before this change sits in `data/processed/`: 64px, bicubic. It still works with `--data_dir data/processed`.)
 
 ## What the preprocessing does
@@ -44,7 +63,11 @@ download. The cache is roughly 0.2 MB per frame (a few GB for tens of thousands 
 4. **Split train/test by contiguous blocks** (`--split_mode block`, the default):
    * The kept frames are cut into blocks of 50 kept frames (`--block_size 50`, which is 500 raw
      frames of gameplay).
-   * 10% of blocks (`--test_frac 0.1`) are picked at random (`--seed 0`) to be **test**. The rest are **train**.
+   * Each block is **test** with probability 10% (`--test_frac 0.1`), decided by `--seed 0` and the
+     block's position. The rest are **train**. So the test set is *about* 10%, and adding more frames
+     never moves an earlier frame between train and test: a partial dataset from a killed job has the
+     same split as the start of the full one. (Before this change the split picked exactly 10% of blocks,
+     so folders built with the old code have a different split. Rebuild them to compare runs fairly.)
    * Why blocks? Even 10 frames apart, frame *k* and frame *k+1* show nearly the same screen. A
      random per-frame split would put near-copies of test images into the training set, and the
      test metrics would quietly measure memorisation. Keeping whole stretches of gameplay together
@@ -60,7 +83,7 @@ download. The cache is roughly 0.2 MB per frame (a few GB for tens of thousands 
 | `train.npy` | `uint8` array `(N_train, size, size, 3)` |
 | `test.npy` | `uint8` array `(N_test, size, size, 3)` |
 | `splits.csv` | `kept_index, original_index, block, split`, one row per kept frame |
-| `summary.json` | settings, counts (`n_kept`, `n_train`, `n_test`), original frame size, detected schema |
+| `summary.json` | settings, counts (`n_kept`, `n_train`, `n_test`), `complete` (false while the job is still running or after a kill), original frame size, detected schema |
 | `preview.png` | 16 evenly spaced kept frames, to sanity-check what the model will see |
 
 Everyone who runs `prepare_data` with the same arguments and seed gets the same split, so you and

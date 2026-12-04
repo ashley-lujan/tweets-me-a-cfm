@@ -189,6 +189,15 @@ After `prepare_data` finishes, open `data/processed_64_box/preview.png` and `sum
 look right and the train/test counts make sense. If it fails to find the image column, rerun with
 `--image_column <name>` (the log prints the dataset's columns).
 
+**If the data job is killed (OOM, time limit), you keep what it got.** Every 2000 kept frames
+(`--save_every`) it rewrites train/test `.npy`, `splits.csv` and `summary.json` in the output folder,
+so you can train on that folder right away (`summary.json` says `"complete": false`). Then either:
+
+```bash
+sbatch jobs/prepare_data.sh                  # continue the download after the last saved frame
+sbatch jobs/prepare_data.sh --cached_only    # or: no more downloading, rebuild from what is cached
+```
+
 ## The four experiments
 
 Every experiment follows the same three steps:

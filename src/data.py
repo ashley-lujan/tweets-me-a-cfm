@@ -31,14 +31,20 @@ def data_info(data_dir: str | Path) -> dict:
 
 
 def to_tensor(imgs: np.ndarray) -> torch.Tensor:
-    """uint8 (N,H,W,3) -> float (N,3,H,W) in [-1, 1]."""
-    return torch.from_numpy(imgs).permute(0, 3, 1, 2).float().div(127.5).sub(1.0)
+    """uint8 (N,H,W,3) numpy -> uint8 (N,3,H,W) tensor. Kept as uint8 (4x smaller than float) so
+    a large or high-resolution dataset fits in GPU/CPU memory; batches are converted by to_float."""
+    return torch.from_numpy(np.ascontiguousarray(imgs)).permute(0, 3, 1, 2).contiguous()
+
+
+def to_float(x: torch.Tensor) -> torch.Tensor:
+    """uint8 images -> float in [-1, 1] (no-op for tensors that are already float)."""
+    return x.float().div(127.5).sub(1.0) if x.dtype == torch.uint8 else x
 
 
 class InfiniteLoader:
-    """Random minibatches from a tensor held entirely on the GPU.
+    """Random float minibatches from a uint8 tensor held entirely on the GPU.
 
-    At 64x64 the whole subsampled dataset is only a few hundred MB, so keeping it on the
+    As uint8, ~25k frames are ~0.3 GB at 64x64 and ~1.2 GB at 128x128, so keeping them on the
     device is far faster than a DataLoader with workers.
     """
 
@@ -53,7 +59,7 @@ class InfiniteLoader:
 
     def __next__(self) -> torch.Tensor:
         idx = torch.randint(0, self.data.shape[0], (self.bs,), generator=self.g).to(self.data.device)
-        x = self.data[idx]
+        x = to_float(self.data[idx])
         if self.hflip:
             flip = torch.rand(self.bs, generator=self.g).to(x.device) < 0.5
             x = torch.where(flip[:, None, None, None], x.flip(-1), x)

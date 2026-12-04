@@ -21,5 +21,8 @@
 #   sbatch jobs/prepare_data.sh                                  # 64px, box filter
 #   sbatch jobs/prepare_data.sh --image_size 128                 # 128px, reuses the cached download
 #   sbatch jobs/prepare_data.sh --image_size 128 --resize_filter nearest
+# If a run is killed, the output folder still holds everything up to the last checkpoint
+# (every --save_every frames). Resubmit the same command to continue the download, or add
+# --cached_only to rebuild from what was already downloaded without downloading more.
 source jobs/env.sh
-python -m src.prepare_data --data_dir --image_size 128 /scratch/general/vast/u0973502/tweets-me-a-cfm/data_dir
+python -m src.prepare_data "$@"

@@ -30,7 +30,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .data import data_info, load_split, to_tensor
+from .data import data_info, load_split, to_float, to_tensor
 from .grid import save_image_grid
 from .flow import build_path, cfm_loss, sample, to_uint8
 
@@ -52,7 +52,7 @@ def eval_fm_loss(model, data: torch.Tensor, path, coupling: str, device, batch_s
     data = data[:max_n]
     total, count = 0.0, 0
     for i in range(0, data.shape[0], batch_size):
-        x1 = data[i:i + batch_size].to(device)
+        x1 = to_float(data[i:i + batch_size].to(device))
         loss = cfm_loss(model, x1, path, coupling, generator=g)
         total += loss.item() * x1.shape[0]
         count += x1.shape[0]
